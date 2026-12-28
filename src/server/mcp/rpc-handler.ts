@@ -360,6 +360,7 @@ function executeTool(
         stageId,
       };
       dataStore.claimedTasks.set(lockKey, record);
+      dataStore.persistState();
       return { claimed: true, lockKey, ...record };
     }
 
@@ -473,6 +474,7 @@ function executeTool(
         },
       };
       dataStore.changeRequests.unshift(cr);
+      dataStore.persistState();
       return {
         proposal: cr,
         notice: '提案已挂起（PENDING_ADMIN_DIFF），严禁自动改写线上公共数字人标准，需 OpenBot 企业端管理员 Diff 核准。',
@@ -600,7 +602,7 @@ function executeTool(
         throw makeError('选择 R99_OTHER_SPECIFIED 时必须在备注栏填写不少于 4 字的说明。', 422, 'MISSING_R99_COMMENT');
       }
 
-      const changes = (args.changes ?? {}) as Record<string, unknown>;
+      const changes = (args.changes ?? args.updates ?? {}) as Record<string, unknown>;
       const auditRows = [];
 
       const stent = dataStore.stentMetrics.find((s) => s.slide_uid === slideUid && s.strut_id === entityId);
@@ -790,6 +792,7 @@ function executeTool(
         logs: [`[${now}] 作业入队 (${jobType}), runMode=${dataStore.runMode}, runId=${runId}`],
       };
       dataStore.asyncJobs.set(jobId, job);
+      dataStore.persistState();
 
       // Simulate asynchronous >5s inference lifecycle quickly for interactive demo responsiveness
       setTimeout(() => {
@@ -797,6 +800,7 @@ function executeTool(
         job.progressPct = 55;
         job.updatedAt = new Date().toISOString();
         job.logs.push(`[${job.updatedAt}] 执行切片分割、红线检测与工作标准 Schema 校验...`);
+        dataStore.persistState();
       }, 300);
 
       setTimeout(() => {
@@ -808,6 +812,7 @@ function executeTool(
           edeiBatchId: dataStore.edeiBatches[0]?.batchId,
           kpiSnapshot: dataStore.computeDomainKpiSnapshot(),
         };
+        dataStore.persistState();
       }, 900);
 
       return { jobId, runId, status: job.status, idempotentHit: false };

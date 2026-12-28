@@ -108,6 +108,7 @@ export function createOpenBotRouter(): Router {
         knowledgeOsConnected: true,
       };
       dataStore.tenantProvisions.set(tenantId, created);
+      dataStore.persistState();
       res.status(201).json({
         idempotent: false,
         cowPreserved: true,
@@ -154,6 +155,7 @@ export function createOpenBotRouter(): Router {
         },
       };
       dataStore.changeRequests.unshift(cr);
+      dataStore.persistState();
       res.status(201).json({ changeRequest: cr });
     },
   );
@@ -192,6 +194,7 @@ export function createOpenBotRouter(): Router {
         }
       }
 
+      dataStore.persistState();
       res.json({ changeRequest: cr, cowRevision: dataStore.tenantProvisions.get(assertion.tenantId)?.cowRevision ?? 1 });
     },
   );
@@ -369,10 +372,12 @@ export function createOpenBotRouter(): Router {
       edeiBundleJson.result?.content[0]?.type === 'text' &&
       Boolean(edeiBundleJson.result?.structuredContent);
 
+    const unlockedSlideUid =
+      dataStore.slides.find((s) => s.review_status !== 'LOCKED_SIGNED')?.slide_uid ?? 'POC-UNLOCKED-PROBE';
     const unlockedPublishRes = await callRpc(
       makeSignedHeaders({ principalId: 'cro_compliance_reporter', roles: ['BOT_WORKER'] }),
       'publish_controlled_report',
-      { slide_uid: 'POC-STN-004' },
+      { slide_uid: unlockedSlideUid },
     );
 
     const evidenceRes = await callRpc(
@@ -528,8 +533,10 @@ export function createOpenBotRouter(): Router {
       checks: g6Checks,
     });
 
+    const overallPassed = results.every((r) => r.passed);
     res.json({
-      overallPassed: results.every((r) => r.passed),
+      ok: overallPassed,
+      overallPassed,
       executedAt: new Date().toISOString(),
       runMode: dataStore.runMode,
       gates: results,

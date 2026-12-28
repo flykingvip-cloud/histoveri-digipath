@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import type {
   AsyncJobRecord,
   AuditTrailRow,
@@ -109,14 +111,131 @@ class DigiPathDataStore {
   }> = [];
 
   private eventCursor = 0;
+  private readonly stateDir: string;
+  private readonly stateFilePath: string;
+  private hydrating = false;
 
   constructor() {
     this.runMode =
       process.env.PLUGIN_RUN_MODE === 'POC_LOCAL_MODE' ? 'POC_LOCAL_MODE' : 'DEMO_SEED_MODE';
-    this.seedInitialState();
+    const edeiDir = process.env.EDEI_STORAGE_DIR?.trim() || './data/edei-vault';
+    const configuredStateDir = process.env.PLUGIN_STATE_DIR?.trim();
+    this.stateDir = path.resolve(configuredStateDir || path.join(edeiDir, 'state'));
+    this.stateFilePath = path.join(this.stateDir, 'state.json');
+
+    if (!this.loadPersistedState()) {
+      this.hydrating = true;
+      this.seedInitialState();
+      this.hydrating = false;
+      this.persistState();
+    }
+  }
+
+  public getStateFilePath(): string {
+    return this.stateFilePath;
+  }
+
+  private loadPersistedState(): boolean {
+    if (!fs.existsSync(this.stateFilePath)) {
+      return false;
+    }
+    try {
+      const raw = fs.readFileSync(this.stateFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        schemaVersion?: number;
+        eventCursor?: number;
+        slides?: SlideManifestRow[];
+        collagenMetrics?: CollagenMetricRow[];
+        stentMetrics?: StentMetricRow[];
+        auditTrail?: AuditTrailRow[];
+        geometries?: Record<string, SlideGeometry>;
+        domainEvents?: DomainEventRecord[];
+        changeRequests?: ChangeRequestRecord[];
+        knowledgeDocs?: KnowledgeDocumentRecord[];
+        edeiBatches?: EdeiBatchPointer[];
+        tenantProvisions?: Record<string, TenantProvisionState>;
+        claimedTasks?: Record<string, { claimedBy: string; claimedAt: string; stageId: string }>;
+        asyncJobs?: Record<string, AsyncJobRecord>;
+        feedbackRecords?: DigiPathDataStore['feedbackRecords'];
+      };
+
+      if (!Array.isArray(parsed.slides) || !Array.isArray(parsed.auditTrail)) {
+        return false;
+      }
+
+      this.hydrating = true;
+      this.eventCursor = typeof parsed.eventCursor === 'number' ? parsed.eventCursor : 0;
+      this.slides = parsed.slides;
+      this.collagenMetrics = Array.isArray(parsed.collagenMetrics) ? parsed.collagenMetrics : [];
+      this.stentMetrics = Array.isArray(parsed.stentMetrics) ? parsed.stentMetrics : [];
+      this.auditTrail = parsed.auditTrail;
+      this.geometries = parsed.geometries && typeof parsed.geometries === 'object' ? parsed.geometries : {};
+      this.domainEvents = Array.isArray(parsed.domainEvents) ? parsed.domainEvents : [];
+      this.changeRequests = Array.isArray(parsed.changeRequests) ? parsed.changeRequests : [];
+      this.knowledgeDocs = Array.isArray(parsed.knowledgeDocs) ? parsed.knowledgeDocs : [];
+      this.edeiBatches = Array.isArray(parsed.edeiBatches) ? parsed.edeiBatches : [];
+      this.feedbackRecords = Array.isArray(parsed.feedbackRecords) ? parsed.feedbackRecords : [];
+
+      this.tenantProvisions = new Map<string, TenantProvisionState>(
+        parsed.tenantProvisions && typeof parsed.tenantProvisions === 'object'
+          ? Object.entries(parsed.tenantProvisions)
+          : [],
+      );
+      this.claimedTasks = new Map(
+        parsed.claimedTasks && typeof parsed.claimedTasks === 'object'
+          ? Object.entries(parsed.claimedTasks)
+          : [],
+      );
+      this.asyncJobs = new Map(
+        parsed.asyncJobs && typeof parsed.asyncJobs === 'object'
+          ? Object.entries(parsed.asyncJobs)
+          : [],
+      );
+      if (this.edeiBatches.length === 0) {
+        this.refreshEdeiBatch();
+      }
+      this.hydrating = false;
+      console.log(
+        `[histoveri-digipath] Hydrated runtime state from ${this.stateFilePath} (slides=${this.slides.length}, audit=${this.auditTrail.length}, provisions=${this.tenantProvisions.size})`,
+      );
+      return true;
+    } catch (err) {
+      this.hydrating = false;
+      console.warn(`[histoveri-digipath] Failed to hydrate state from ${this.stateFilePath}, falling back to seed:`, err);
+      return false;
+    }
+  }
+
+  /** Atomic write (tmp file + renameSync) to prevent partial/corrupted state on crash or restart */
+  public persistState(): void {
+    if (this.hydrating) return;
+    fs.mkdirSync(this.stateDir, { recursive: true });
+    const tmpPath = `${this.stateFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const snapshot = {
+      schemaVersion: 1,
+      savedAt: new Date().toISOString(),
+      runMode: this.runMode,
+      eventCursor: this.eventCursor,
+      slides: this.slides,
+      collagenMetrics: this.collagenMetrics,
+      stentMetrics: this.stentMetrics,
+      auditTrail: this.auditTrail,
+      geometries: this.geometries,
+      domainEvents: this.domainEvents,
+      changeRequests: this.changeRequests,
+      knowledgeDocs: this.knowledgeDocs,
+      edeiBatches: this.edeiBatches,
+      tenantProvisions: Object.fromEntries(this.tenantProvisions.entries()),
+      claimedTasks: Object.fromEntries(this.claimedTasks.entries()),
+      asyncJobs: Object.fromEntries(this.asyncJobs.entries()),
+      feedbackRecords: this.feedbackRecords,
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
+    fs.renameSync(tmpPath, this.stateFilePath);
   }
 
   public resetDemoState(): void {
+    this.hydrating = true;
     this.slides = [];
     this.collagenMetrics = [];
     this.stentMetrics = [];
@@ -127,10 +246,13 @@ class DigiPathDataStore {
     this.changeRequests = [];
     this.knowledgeDocs = [];
     this.edeiBatches = [];
+    this.tenantProvisions.clear();
     this.claimedTasks.clear();
     this.feedbackRecords = [];
     this.eventCursor = 0;
     this.seedInitialState();
+    this.hydrating = false;
+    this.persistState();
   }
 
   private seedInitialState(): void {
@@ -662,6 +784,7 @@ class DigiPathDataStore {
     const fullRow: AuditTrailRow = { ...unsignedRow, row_hash };
     this.auditTrail.push(fullRow);
     this.refreshEdeiBatch();
+    this.persistState();
     return fullRow;
   }
 
@@ -685,6 +808,7 @@ class DigiPathDataStore {
       payload,
     };
     this.domainEvents.push(ev);
+    this.persistState();
     return ev;
   }
 
@@ -1419,6 +1543,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
     } else {
       this.knowledgeDocs.unshift(doc);
     }
+    this.persistState();
     return doc;
   }
 
@@ -1428,6 +1553,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
     doc.tombstoned = true;
     doc.tombstoned_at = new Date().toISOString();
     doc.tombstone_reason = reason;
+    this.persistState();
     return doc;
   }
 }

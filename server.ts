@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,6 +7,9 @@ import { createOpenBotRouter } from './src/server/routes/openbot-routes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const PLUGIN_ID = 'histoveri-digipath';
+const PLUGIN_VERSION = '0.2.0-poc';
 
 function resolveServerPort(): number {
   const args = process.argv.slice(2);
@@ -19,12 +22,45 @@ function resolveServerPort(): number {
       if (Number.isInteger(parsed) && parsed > 0) return parsed;
     }
   }
+  if (process.env.NODE_ENV === 'production' && process.env.PLUGIN_PORT) {
+    const parsed = Number(process.env.PLUGIN_PORT);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
   return 3000;
+}
+
+function buildFrameAncestorsCsp(): string {
+  const raw = process.env.OPENBOT_TRUSTED_ORIGINS ?? 'https://www.openbot.love';
+  const origins = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== '*' && /^https?:\/\/[^\s;,'"]+$/.test(s));
+  const uniqueOrigins = Array.from(new Set(origins.length > 0 ? origins : ['https://www.openbot.love']));
+  return `frame-ancestors 'self' ${uniqueOrigins.join(' ')}`;
 }
 
 async function startServer() {
   const app = express();
   const PORT = resolveServerPort();
+  const frameAncestorsCsp = buildFrameAncestorsCsp();
+
+  app.disable('x-powered-by');
+
+  // Global security headers for OpenBot same-screen iframe embedding (strict origin allowlist, never '*')
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Content-Security-Policy', frameAncestorsCsp);
+    next();
+  });
+
+  // Lightweight health check endpoint for container probes & reverse-proxy monitoring
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({
+      ok: true,
+      pluginId: PLUGIN_ID,
+      version: PLUGIN_VERSION,
+    });
+  });
 
   // Capture rawBody strictly for HMAC-SHA256 verification on webhook/tombstone routes
   app.use(
@@ -58,11 +94,13 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     const mode = process.env.PLUGIN_RUN_MODE === 'POC_LOCAL_MODE' ? 'POC_LOCAL_MODE' : 'DEMO_SEED_MODE';
-    console.log(`[histoveri-digipath] OpenBot Plugin Server listening on http://0.0.0.0:${PORT} (${mode})`);
+    console.log(
+      `[${PLUGIN_ID}] OpenBot Plugin Server listening on http://0.0.0.0:${PORT} (${mode}, env=${isProduction ? 'production' : 'development'})`,
+    );
   });
 }
 
 startServer().catch((err) => {
-  console.error('[histoveri-digipath] Failed to start server:', err);
+  console.error(`[${PLUGIN_ID}] Failed to start server:`, err);
   process.exit(1);
 });

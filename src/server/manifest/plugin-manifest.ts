@@ -1,4 +1,4 @@
-import type { OpenBotRole } from '../../shared/types.ts';
+import { REASON_CODE_DICTIONARY, type OpenBotRole } from '../../shared/types.ts';
 import type { ToolAccessKind } from '../auth/openbot-assertion.ts';
 
 export interface PluginToolDefinition {
@@ -44,19 +44,7 @@ export interface PluginAgentBlueprint {
   };
 }
 
-const REASON_CODE_ENUM = [
-  'R01_ARTIFACT_FALSE_POS',
-  'R02_STRUT_HALO_SEPARATION',
-  'R03_POSTMORTEM_CLOT',
-  'R04_STAINING_SHIFT',
-  'R05_OBLIQUE_SECTION_BIAS',
-  'R06_BOUNDARY_CONTOUR_DRIFT',
-  'R07_CELL_CLASS_MISASSIGN',
-  'R08_LYMPH_NODE_BENIGN_DEBRIS',
-  'R09_INJURY_GRADE_RECLASS',
-  'R10_EXPERT_ARBITRATION',
-  'R99_OTHER_DOCUMENTED',
-];
+const REASON_CODE_ENUM = REASON_CODE_DICTIONARY.map((r) => r.code);
 
 export const REGISTERED_MCP_TOOLS: PluginToolDefinition[] = [
   // Family 1: Read-only posture & evidence retrieval
@@ -331,7 +319,7 @@ export const REGISTERED_MCP_TOOLS: PluginToolDefinition[] = [
         },
         comment: { type: 'string', description: '病理专家复核/改判医学依据说明。' },
         review_sec: { type: 'number', description: '本次复核耗时（秒）。' },
-        updates: {
+        changes: {
           type: 'object',
           description: '改判后的具体字段新值（如 thrombus_flag、uncovered_flag、schwartz_injury_score、necrosis_flag、lymph_node_particle_flag）。',
           additionalProperties: true,
