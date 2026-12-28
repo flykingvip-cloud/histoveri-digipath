@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -107,6 +107,21 @@ export default function App() {
 
   // Strict Origin-Whitelisted postMessage listener & outbound OPENBOT_NAVIGATE sync (never targetOrigin: '*')
   const [verifiedHostOrigin, setVerifiedHostOrigin] = useState<string | null>(null);
+  const [pendingNavigateFocus, setPendingNavigateFocus] = useState<{
+    slideUid?: string;
+    entityId?: string;
+    zoom: number;
+    nonce: number;
+  } | null>(null);
+  const navigateFocusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (navigateFocusTimerRef.current !== null) {
+        window.clearTimeout(navigateFocusTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const handleHostMessage = (event: MessageEvent) => {
@@ -126,6 +141,7 @@ export default function App() {
               view?: ActiveWorkspaceTab;
               slide_uid?: string;
               entity_id?: string;
+              zoom?: number;
             };
           }
         | undefined;
@@ -141,15 +157,75 @@ export default function App() {
         });
         refreshState().catch(() => {});
       } else if (data.type === 'OPENBOT_NAVIGATE' && data.payload) {
-        if (data.payload.view) setActiveTab(data.payload.view);
+        if (data.payload.view) {
+          setActiveTab(data.payload.view);
+        } else if (data.payload.entity_id) {
+          setActiveTab('workbench');
+        }
         if (data.payload.slide_uid) setSelectedSlideUid(data.payload.slide_uid);
         if (data.payload.entity_id) setSelectedEntityId(data.payload.entity_id);
+        if (data.payload.entity_id || typeof data.payload.zoom === 'number') {
+          setPendingNavigateFocus({
+            slideUid: data.payload.slide_uid,
+            entityId: data.payload.entity_id,
+            zoom: typeof data.payload.zoom === 'number' ? data.payload.zoom : 4,
+            nonce: Date.now(),
+          });
+        }
       }
     };
 
     window.addEventListener('message', handleHostMessage);
     return () => window.removeEventListener('message', handleHostMessage);
   }, [trustedOrigins, refreshState, state?.runMode]);
+
+  // Resolve entity coordinates and smoothly zoom SlideViewerCanvas to 40x after OPENBOT_NAVIGATE
+  useEffect(() => {
+    if (!pendingNavigateFocus || !state || activeTab !== 'workbench') return;
+    const targetSlideUid = pendingNavigateFocus.slideUid ?? selectedSlideUid;
+    if (selectedSlideUid !== targetSlideUid) return;
+
+    const targetEntityId = pendingNavigateFocus.entityId;
+    let x = 500;
+    let y = 375;
+    if (targetEntityId) {
+      const stentHit = state.stentMetrics.find(
+        (m) => m.slide_uid === targetSlideUid && m.strut_id === targetEntityId,
+      );
+      const collagenHit = state.collagenMetrics.find(
+        (m) => m.slide_uid === targetSlideUid && m.roi_id === targetEntityId,
+      );
+      const redlineHit = state.redlineAlerts.find(
+        (a) => a.slide_uid === targetSlideUid && a.entity_id === targetEntityId,
+      );
+      if (stentHit) {
+        x = stentHit.focus_x;
+        y = stentHit.focus_y;
+      } else if (collagenHit) {
+        x = collagenHit.focus_x;
+        y = collagenHit.focus_y;
+      } else if (redlineHit) {
+        x = redlineHit.focus_x;
+        y = redlineHit.focus_y;
+      }
+    }
+
+    const req = {
+      x,
+      y,
+      zoom: pendingNavigateFocus.zoom,
+      nonce: pendingNavigateFocus.nonce,
+    };
+    setPendingNavigateFocus(null);
+
+    if (navigateFocusTimerRef.current !== null) {
+      window.clearTimeout(navigateFocusTimerRef.current);
+    }
+    navigateFocusTimerRef.current = window.setTimeout(() => {
+      setFocusRequest(req);
+      navigateFocusTimerRef.current = null;
+    }, 80);
+  }, [pendingNavigateFocus, state, activeTab, selectedSlideUid]);
 
   useEffect(() => {
     if (!isEmbedded || !verifiedHostOrigin || !trustedOrigins.includes(verifiedHostOrigin)) return;

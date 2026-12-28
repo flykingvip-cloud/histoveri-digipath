@@ -162,7 +162,7 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
   // Smooth animated fly-to when user clicks Strut S07 or any Redline Alert
   useEffect(() => {
     if (!focusRequest || fittedBox.width <= 0) return;
-    const targetZoom = Math.min(4.2, Math.max(1.5, focusRequest.zoom));
+    const targetZoom = Math.min(4.2, Math.max(1, focusRequest.zoom));
     const dxFromCenter = ((focusRequest.x - 500) / 1000) * fittedBox.width;
     const dyFromCenter = ((focusRequest.y - 375) / 750) * fittedBox.height;
 
