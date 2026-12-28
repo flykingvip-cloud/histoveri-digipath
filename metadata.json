@@ -1,0 +1,8 @@
+{
+  "name": "通和数字病理定量评价工作台 (tonghe-digipath-cro)",
+  "description": "面向胶原蛋白软组织植入物与心血管金属支架硬组织切片的数字病理临床前定量评价 OpenBot 标准行业插件工作台，完整支持人机协同五阶段闭环、哈希链审计留痕、POC 盲测验收看板与 MCP 网关协议。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

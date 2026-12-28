@@ -1,0 +1,238 @@
+import type {
+  AsyncJobRecord,
+  AuditTrailRow,
+  ChangeRequestRecord,
+  CollagenMetricRow,
+  DomainEventRecord,
+  DomainKpiSnapshot,
+  EdeiBatchPointer,
+  GateCheckResult,
+  KnowledgeDocumentRecord,
+  OpenBotAssertion,
+  PluginRunMode,
+  Point2D,
+  ReasonCode,
+  SafetyRedlineAlert,
+  SlideGeometry,
+  SlideManifestRow,
+  StentMetricRow,
+} from '../shared/types';
+
+export interface WorkbenchStatePayload {
+  runMode: PluginRunMode;
+  principal: OpenBotAssertion;
+  slides: SlideManifestRow[];
+  stentMetrics: StentMetricRow[];
+  collagenMetrics: CollagenMetricRow[];
+  geometries: Record<string, SlideGeometry>;
+  redlineAlerts: SafetyRedlineAlert[];
+  auditTrail: AuditTrailRow[];
+  kpiSnapshot: DomainKpiSnapshot;
+  knowledgeDocs: KnowledgeDocumentRecord[];
+  edeiBatches: EdeiBatchPointer[];
+  changeRequests: ChangeRequestRecord[];
+  domainEvents: DomainEventRecord[];
+  asyncJobs: AsyncJobRecord[];
+  feedbackRecords: Array<{
+    id: string;
+    slide_uid: string;
+    entity_id: string;
+    field_name: string;
+    old_value: string;
+    new_value: string;
+    reason_code: ReasonCode;
+    relayedAt: string;
+  }>;
+  integrity: {
+    hashChain: { valid: boolean; rowCount: number; brokenAtSeqId: string | null };
+    animalIsolation: { isolated: boolean; overlappingAnimals: string[] };
+  };
+}
+
+export interface SessionCredentials {
+  token: string;
+  assertion: string;
+  principal: OpenBotAssertion;
+  trustedOrigins: string[];
+  runMode: PluginRunMode;
+}
+
+// Held strictly in JS memory (never localStorage or sessionStorage)
+let activeCredentials: SessionCredentials | null = null;
+
+export function setSessionCredentials(creds: SessionCredentials): void {
+  activeCredentials = creds;
+}
+
+export function getSessionCredentials(): SessionCredentials | null {
+  return activeCredentials;
+}
+
+function authHeaders(): Record<string, string> {
+  if (!activeCredentials) {
+    throw new Error('OpenBot session assertion not initialized');
+  }
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${activeCredentials.token}`,
+    'X-OpenBot-Assertion': activeCredentials.assertion,
+  };
+}
+
+export async function bootstrapDemoSession(): Promise<SessionCredentials> {
+  const res = await fetch('/api/workbench/demo-session');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: 'Failed to initialize OpenBot session' }));
+    throw new Error(err.message || `HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as SessionCredentials;
+  setSessionCredentials(data);
+  return data;
+}
+
+export async function fetchWorkbenchState(): Promise<WorkbenchStatePayload> {
+  const res = await fetch('/api/workbench/state', { headers: authHeaders() });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: `HTTP ${res.status}` }));
+    throw new Error(err.message || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as WorkbenchStatePayload;
+}
+
+export async function callMcpTool<T = Record<string, unknown>>(
+  toolName: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const res = await fetch('/api/mcp/rpc', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: `ui-${Date.now()}`,
+      method: 'tools/call',
+      params: { name: toolName, arguments: args },
+    }),
+  });
+  const json = (await res.json()) as { result?: T; error?: { message?: string; code?: number } };
+  if (!res.ok || json.error) {
+    throw new Error(json.error?.message || `MCP 调用失败 (HTTP ${res.status})`);
+  }
+  return json.result as T;
+}
+
+export async function saveContourRecalc(params: {
+  slide_uid: string;
+  contourKey: 'laPolygon' | 'ielPolygon' | 'eelPolygon' | 'implantPolygon' | 'capsulePolygon';
+  points: Point2D[];
+  reason_code: ReasonCode;
+  review_sec: number;
+}) {
+  const res = await fetch('/api/workbench/contour-recalc', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(params),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json;
+}
+
+export async function publishControlledReport(slideUid: string) {
+  const res = await fetch('/api/workbench/knowledge/publish', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ slide_uid: slideUid }),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json;
+}
+
+export async function tombstoneControlledReport(assetId: string, reason: string) {
+  const res = await fetch('/api/workbench/knowledge/tombstone', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ asset_id: assetId, reason }),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json;
+}
+
+export async function searchKnowledgeOs(query: string) {
+  const res = await fetch(`/api/workbench/knowledge/search?q=${encodeURIComponent(query)}`, {
+    headers: authHeaders(),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as {
+    query: string;
+    totalActiveDocs: number;
+    tombstonedCount: number;
+    hits: Array<{ asset_id: string; kb_uri: string; title: string; sha256: string; published_at: string }>;
+  };
+}
+
+export async function fetchExportBundle() {
+  const res = await fetch('/api/export/bundle', { headers: authHeaders() });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as {
+    runMode: PluginRunMode;
+    edeiPointer: EdeiBatchPointer;
+    integrity: {
+      hashChain: { valid: boolean; rowCount: number; brokenAtSeqId: string | null };
+      animalIsolation: { isolated: boolean; overlappingAnimals: string[] };
+    };
+    files: Record<string, string>;
+    sha256Manifest: Record<string, string>;
+    sha256FileText: string;
+  };
+}
+
+export async function fetchPluginManifestAndStandards() {
+  const [mRes, sRes] = await Promise.all([
+    fetch('/api/integration/openbot/plugin/manifest'),
+    fetch('/api/integration/openbot/collaboration-standards'),
+  ]);
+  return {
+    manifest: await mRes.json(),
+    standards: await sRes.json(),
+  };
+}
+
+export async function reviewChangeRequest(id: string, decision: 'APPROVE' | 'REJECT', note: string) {
+  const res = await fetch(`/api/integration/openbot/plugin/change-requests/${encodeURIComponent(id)}/review`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ decision, note }),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json;
+}
+
+export async function runSelfTestGates() {
+  const res = await fetch('/api/integration/openbot/plugin/self-test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as {
+    overallPassed: boolean;
+    executedAt: string;
+    runMode: PluginRunMode;
+    gates: GateCheckResult[];
+  };
+}
+
+export async function resetDemoSeedData() {
+  const res = await fetch('/api/workbench/reset-demo', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json;
+}
