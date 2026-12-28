@@ -8,9 +8,23 @@ import { createOpenBotRouter } from './src/server/routes/openbot-routes.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (args[i].startsWith('--port=')) {
+      const parsed = Number(args[i].slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 3000;
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT ?? 3000);
+  const PORT = resolveServerPort();
 
   // Capture rawBody strictly for HMAC-SHA256 verification on webhook/tombstone routes
   app.use(
@@ -44,11 +58,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     const mode = process.env.PLUGIN_RUN_MODE === 'POC_LOCAL_MODE' ? 'POC_LOCAL_MODE' : 'DEMO_SEED_MODE';
-    console.log(`[tonghe-digipath-cro] OpenBot Plugin Server listening on http://0.0.0.0:${PORT} (${mode})`);
+    console.log(`[histoveri-digipath] OpenBot Plugin Server listening on http://0.0.0.0:${PORT} (${mode})`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('[tonghe-digipath-cro] Failed to start server:', err);
+  console.error('[histoveri-digipath] Failed to start server:', err);
   process.exit(1);
 });

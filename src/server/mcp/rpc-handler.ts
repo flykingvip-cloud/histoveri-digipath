@@ -72,7 +72,7 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
         protocolVersion: '2025-03-26',
         pluginProtocol: 'openbot-plugin/1.1',
         serverInfo: {
-          name: 'tonghe-digipath-cro-mcp-gateway',
+          name: 'histoveri-digipath-mcp-gateway',
           version: '0.1.0-poc',
         },
         capabilities: {

@@ -194,7 +194,7 @@ export const REGISTERED_MCP_TOOLS: PluginToolDefinition[] = [
 export function buildPluginManifest() {
   return {
     protocolVersion: 'openbot-plugin/1.1',
-    pluginId: 'tonghe-digipath-cro',
+    pluginId: 'histoveri-digipath',
     version: '0.1.0-poc',
     displayName: '数字病理临床前定量评价工作台',
     vendor: '北京通和立泰生物科技有限公司 · 行业标准插件首版',

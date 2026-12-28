@@ -1350,7 +1350,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
     this.knowledgeDocs = [
       {
         asset_id: 'KOS-ASSET-SLIDE-COL003',
-        kb_uri: 'kb://tonghe-digipath-cro/reports/POC-COL-003-summary-a4',
+        kb_uri: 'kb://histoveri-digipath/reports/POC-COL-003-summary-a4',
         title: '《单切片病理定量评价摘要卡 · POC-COL-003》',
         doc_type: 'SLIDE_SUMMARY_CARD',
         format: 'markdown_a4',
@@ -1363,7 +1363,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
       },
       {
         asset_id: 'KOS-ASSET-POC-REPORT-01',
-        kb_uri: 'kb://tonghe-digipath-cro/reports/POC-blind-feasibility-eval-2026',
+        kb_uri: 'kb://histoveri-digipath/reports/POC-blind-feasibility-eval-2026',
         title: '《POC 盲测可行性评估报告》',
         doc_type: 'POC_BLIND_EVAL_REPORT',
         format: 'markdown_a4',
@@ -1375,7 +1375,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
       },
       {
         asset_id: 'KOS-ASSET-SOP-ISO10993',
-        kb_uri: 'kb://tonghe-digipath-cro/standards/ISO10993-6-GB16886-6-SOP',
+        kb_uri: 'kb://histoveri-digipath/standards/ISO10993-6-GB16886-6-SOP',
         title: '《评价工作标准与 ISO 10993-6:2026 / GB/T 16886.6-2022 核查 SOP 草案》',
         doc_type: 'ISO_GB_SOP_DRAFT',
         format: 'markdown_a4',
@@ -1403,7 +1403,7 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
     const existingIdx = this.knowledgeDocs.findIndex((d) => d.asset_id === assetId);
     const doc: KnowledgeDocumentRecord = {
       asset_id: assetId,
-      kb_uri: `kb://tonghe-digipath-cro/reports/${slideUid}-summary-a4`,
+      kb_uri: `kb://histoveri-digipath/reports/${slideUid}-summary-a4`,
       title: `《单切片病理定量评价摘要卡 · ${slideUid}》`,
       doc_type: 'SLIDE_SUMMARY_CARD',
       format: 'markdown_a4',

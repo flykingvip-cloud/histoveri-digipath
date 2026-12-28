@@ -105,7 +105,9 @@ export default function App() {
     };
   }, []);
 
-  // Strict Origin-Whitelisted postMessage listener for OPENBOT_IDENTITY_SYNC & OPENBOT_NAVIGATE
+  // Strict Origin-Whitelisted postMessage listener & outbound OPENBOT_NAVIGATE sync (never targetOrigin: '*')
+  const [verifiedHostOrigin, setVerifiedHostOrigin] = useState<string | null>(null);
+
   useEffect(() => {
     const handleHostMessage = (event: MessageEvent) => {
       if (!trustedOrigins.includes(event.origin)) {
@@ -113,6 +115,7 @@ export default function App() {
         setDroppedUntrustedPostMessages((c) => c + 1);
         return;
       }
+      setVerifiedHostOrigin(event.origin);
       const data = event.data as
         | {
             type?: string;
@@ -147,6 +150,20 @@ export default function App() {
     window.addEventListener('message', handleHostMessage);
     return () => window.removeEventListener('message', handleHostMessage);
   }, [trustedOrigins, refreshState, state?.runMode]);
+
+  useEffect(() => {
+    if (!isEmbedded || !verifiedHostOrigin || !trustedOrigins.includes(verifiedHostOrigin)) return;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'OPENBOT_NAVIGATE',
+          pluginId: 'histoveri-digipath',
+          payload: { view: activeTab, slide_uid: selectedSlideUid, entity_id: selectedEntityId },
+        },
+        verifiedHostOrigin,
+      );
+    }
+  }, [isEmbedded, verifiedHostOrigin, trustedOrigins, activeTab, selectedSlideUid, selectedEntityId]);
 
   // Increment review timer while on the review workbench tab for unlocked slides
   useEffect(() => {
@@ -387,17 +404,17 @@ export default function App() {
       : 0;
 
   return (
-    <div className="min-h-screen h-screen flex flex-col bg-slate-50 text-slate-900 overflow-hidden">
+    <div className="min-h-screen md:h-screen flex flex-col bg-slate-50 text-slate-900 md:overflow-hidden">
       {/* Standalone Top Bar (Automatically hidden when ?embed=1 in OpenBot host shell) */}
       {!isEmbedded && (
-        <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8">
+        <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-4 md:px-6 flex items-center justify-between gap-4 md:gap-8">
           {/* Zone 1: Single-element brand wordmark */}
           <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             数字病理临床前评价工作台
           </span>
 
           {/* Zone 2: Clean single-line text navigation tabs */}
-          <nav className="flex items-center gap-7 text-sm font-medium">
+          <nav className="flex items-center gap-4 md:gap-7 text-sm font-medium overflow-x-auto">
             {[
               { id: 'workbench' as const, label: '阅片复核工作台' },
               { id: 'dashboard' as const, label: 'POC 验收看板与导出' },
@@ -543,10 +560,10 @@ export default function App() {
       {/* Main Content Area */}
       {activeTab === 'workbench' ? (
         <div className="flex-1 flex flex-col min-h-0">
-          {/* Three-Column Digital Pathology Workbench */}
-          <div className="flex-1 grid grid-cols-1 lg:grid-cols-[276px_1fr_328px] gap-3 p-3 min-h-0 overflow-hidden">
+          {/* Three-Column Digital Pathology Workbench (Side-by-side from 768px up so viewer stays full-height) */}
+          <div className="flex-1 grid grid-cols-1 md:grid-cols-[228px_minmax(0,1fr)_276px] xl:grid-cols-[276px_minmax(0,1fr)_328px] gap-3 p-3 min-h-0 md:overflow-hidden">
             {/* LEFT COLUMN: Pinned Safety Redlines & Slide Queue */}
-            <aside className="flex flex-col bg-white border border-slate-200 rounded-md overflow-hidden min-h-0">
+            <aside className="flex flex-col bg-white border border-slate-200 rounded-md overflow-hidden min-h-0 max-h-[360px] md:max-h-none">
               {/* Pinned Safety Redlines */}
               <div className="p-3 border-b border-slate-200 bg-rose-50/40 shrink-0">
                 <div className="flex items-center justify-between mb-2">
@@ -662,7 +679,7 @@ export default function App() {
             </aside>
 
             {/* CENTER STAGE: Interactive Digital Pathology Canvas */}
-            <main className="min-h-0 flex flex-col">
+            <main className="min-h-[460px] md:min-h-0 flex flex-col">
               <SlideViewerCanvas
                 slide={currentSlide}
                 geometry={currentGeometry}

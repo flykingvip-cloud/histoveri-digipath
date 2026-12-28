@@ -151,7 +151,7 @@ export function createOpenBotRouter(): Router {
     requireOpenBotAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const assertion = req.openbot!;
-      if (!assertion.roles.includes('TENANT_ADMIN') && !assertion.roles.includes('ADJUDICATOR')) {
+      if (!assertion.roles.includes('TENANT_ADMIN')) {
         res.status(403).json({
           error: 'FORBIDDEN_ADMIN_ONLY',
           message: '禁止越权改写公共数字人配置：仅 OpenBot 企业端管理员（TENANT_ADMIN）可执行 Diff 核准发布。',
@@ -185,7 +185,7 @@ export function createOpenBotRouter(): Router {
 
   // 6. POST /api/integration/openbot/plugin/self-test (Runs real automated verification across Gates 1-6!)
   router.post('/api/integration/openbot/plugin/self-test', async (req: Request, res: Response) => {
-    const port = Number(process.env.PORT ?? 3000);
+    const port = req.socket.localPort || 3000;
     const baseUrl = `http://127.0.0.1:${port}`;
     const results: GateCheckResult[] = [];
 
@@ -277,6 +277,11 @@ export function createOpenBotRouter(): Router {
       'submit_human_gate_decision',
       { slide_uid: 'POC-STN-004', entity_id: 'S07', actionType: 'LOCK_SIGN' },
     );
+    const nonAdminCrRes = await fetch(`${baseUrl}/api/integration/openbot/plugin/change-requests/CR-2026-001/review`, {
+      method: 'POST',
+      headers: makeSignedHeaders({ principalId: 'PATH_NON_ADMIN', roles: ['PATHOLOGIST_R1'] }),
+      body: JSON.stringify({ decision: 'APPROVE' }),
+    });
 
     const g2Checks = [
       { name: '① 缺失/伪造 X-OpenBot-Assertion → HTTP 401', passed: noSigRes.status === 401 && forgedSigRes.status === 401, detail: `缺失=${noSigRes.status}, 伪造=${forgedSigRes.status}` },
@@ -285,6 +290,7 @@ export function createOpenBotRouter(): Router {
       { name: '④ EXTERNAL_SPONSOR 调用纠偏回流 → HTTP 403', passed: extSponsorRes.status === 403, detail: `HTTP ${extSponsorRes.status}` },
       { name: '⑤ appAccessEnabled=false 禁用成员拦截 → HTTP 403', passed: disabledUserRes.status === 403, detail: `HTTP ${disabledUserRes.status}` },
       { name: '⑥ BOT_WORKER 越权代签 LOCK_SIGN / 红线 → HTTP 403', passed: botLockRes.status === 403, detail: `HTTP ${botLockRes.status}` },
+      { name: '⑦ 非企业管理员越权核准标准变更提案 → HTTP 403', passed: nonAdminCrRes.status === 403, detail: `HTTP ${nonAdminCrRes.status}` },
     ];
     results.push({
       gateId: 'GATE-2',
@@ -625,7 +631,7 @@ export function createOpenBotRouter(): Router {
     }
     const { asset_id, reason } = (req.body ?? {}) as { asset_id?: string; reason?: string };
     const bodyStr = JSON.stringify({ asset_id, reason, tombstone: true });
-    const port = Number(process.env.PORT ?? 3000);
+    const port = req.socket.localPort || 3000;
     const resp = await fetch(`http://127.0.0.1:${port}/v2/bridge:tombstone`, {
       method: 'POST',
       headers: {

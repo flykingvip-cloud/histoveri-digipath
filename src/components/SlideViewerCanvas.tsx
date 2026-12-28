@@ -3,6 +3,7 @@ import {
   Check,
   Columns2,
   Maximize2,
+  Minimize2,
   Move,
   PenTool,
   RotateCcw,
@@ -71,6 +72,8 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isAnimatingView, setIsAnimatingView] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [toolMode, setToolMode] = useState<ViewerToolMode>('pan');
   const [compareSplitPct, setCompareSplitPct] = useState(50);
   const [imgError, setImgError] = useState(false);
@@ -117,19 +120,51 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
     setActiveContourKey(slide.category === 'STENT_HARD_TISSUE' ? 'laPolygon' : 'capsulePolygon');
   }, [slide.slide_uid, slide.category]);
 
+  // Measure optical stage dynamically so the 4:3 microscopy canvas always maximizes available space
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setStageSize({ width: rect.width, height: rect.height });
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isFullscreen]);
+
+  // Escape key exits fullscreen viewing cleanly
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen]);
+
+  // Compute exact 4:3 fitted box inside optical stage
+  const fittedBox = useMemo(() => {
+    if (stageSize.width <= 0 || stageSize.height <= 0) {
+      return { width: 640, height: 480 };
+    }
+    const pad = 16;
+    const availW = Math.max(120, stageSize.width - pad);
+    const availH = Math.max(90, stageSize.height - pad);
+    const imgAspect = 4 / 3;
+    if (availW / availH > imgAspect) {
+      return { width: Math.floor(availH * imgAspect), height: Math.floor(availH) };
+    }
+    return { width: Math.floor(availW), height: Math.floor(availW / imgAspect) };
+  }, [stageSize]);
+
   // Smooth animated fly-to when user clicks Strut S07 or any Redline Alert
   useEffect(() => {
-    if (!focusRequest || !stageRef.current) return;
-    const rect = stageRef.current.getBoundingClientRect();
+    if (!focusRequest || fittedBox.width <= 0) return;
     const targetZoom = Math.min(4.2, Math.max(1.5, focusRequest.zoom));
-    // SVG is centered inside stage preserving 4:3 aspect ratio
-    const stageAspect = rect.width / Math.max(rect.height, 1);
-    const imgAspect = 1000 / 750;
-    const renderW = stageAspect > imgAspect ? rect.height * imgAspect : rect.width;
-    const renderH = stageAspect > imgAspect ? rect.height : rect.width / imgAspect;
-
-    const dxFromCenter = ((focusRequest.x - 500) / 1000) * renderW;
-    const dyFromCenter = ((focusRequest.y - 375) / 750) * renderH;
+    const dxFromCenter = ((focusRequest.x - 500) / 1000) * fittedBox.width;
+    const dyFromCenter = ((focusRequest.y - 375) / 750) * fittedBox.height;
 
     setIsAnimatingView(true);
     setZoom(targetZoom);
@@ -139,7 +174,7 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
     });
     const timer = window.setTimeout(() => setIsAnimatingView(false), 450);
     return () => window.clearTimeout(timer);
-  }, [focusRequest]);
+  }, [focusRequest, fittedBox.width, fittedBox.height]);
 
   const getPolygon = useCallback(
     (key: 'laPolygon' | 'ielPolygon' | 'eelPolygon' | 'implantPolygon' | 'capsulePolygon'): Point2D[] | undefined => {
@@ -185,15 +220,75 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
     };
   };
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.18 : 0.85;
-    setIsAnimatingView(false);
-    setZoom((z) => {
-      const next = Math.min(4.8, Math.max(1, Number((z * factor).toFixed(2))));
-      if (next === 1) setPan({ x: 0, y: 0 });
-      return next;
+  const zoomToLevel = useCallback((targetZoom: number, animate = true) => {
+    const clamped = Math.min(5, Math.max(1, Number(targetZoom.toFixed(2))));
+    setIsAnimatingView(animate);
+    setZoom(clamped);
+    if (clamped === 1) {
+      setPan({ x: 0, y: 0 });
+    }
+    if (animate) {
+      window.setTimeout(() => setIsAnimatingView(false), 320);
+    }
+  }, []);
+
+  const resetViewport = useCallback(() => {
+    setIsAnimatingView(true);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    window.setTimeout(() => setIsAnimatingView(false), 360);
+  }, []);
+
+  // Non-passive wheel listener so mouse-wheel zooming is smooth and anchored around cursor without scrolling page
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cursorDx = e.clientX - (rect.left + rect.width / 2);
+      const cursorDy = e.clientY - (rect.top + rect.height / 2);
+      const factor = e.deltaY < 0 ? 1.2 : 0.83;
+
+      setIsAnimatingView(false);
+      setZoom((prevZoom) => {
+        const nextZoom = Math.min(5, Math.max(1, Number((prevZoom * factor).toFixed(2))));
+        if (nextZoom === 1) {
+          setPan({ x: 0, y: 0 });
+        } else if (nextZoom !== prevZoom) {
+          const ratio = nextZoom / prevZoom;
+          setPan((prevPan) => ({
+            x: cursorDx - (cursorDx - prevPan.x) * ratio,
+            y: cursorDy - (cursorDy - prevPan.y) * ratio,
+          }));
+        }
+        return nextZoom;
+      });
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, [isFullscreen]);
+
+  const handleStageDoubleClick = (e: React.MouseEvent) => {
+    if (toolMode !== 'pan') return;
+    const el = stageRef.current;
+    if (!el) return;
+    if (zoom >= 2.8) {
+      resetViewport();
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const cursorDx = e.clientX - (rect.left + rect.width / 2);
+    const cursorDy = e.clientY - (rect.top + rect.height / 2);
+    const nextZoom = zoom < 1.8 ? 2.2 : 4.0;
+    const ratio = nextZoom / zoom;
+    setIsAnimatingView(true);
+    setZoom(nextZoom);
+    setPan({
+      x: cursorDx - (cursorDx - pan.x) * ratio,
+      y: cursorDy - (cursorDy - pan.y) * ratio,
     });
+    window.setTimeout(() => setIsAnimatingView(false), 360);
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
@@ -290,9 +385,15 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
   const capsulePoly = getPolygon('capsulePolygon');
 
   return (
-    <div className="flex flex-col h-full bg-white border border-slate-200 rounded-md overflow-hidden">
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 flex flex-col bg-white overflow-hidden'
+          : 'flex flex-col h-full bg-white border border-slate-200 rounded-md overflow-hidden'
+      }
+    >
       {/* Top Overlay Control Strip: Layer Toggles */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs shrink-0">
         <div className="flex flex-wrap items-center gap-3">
           <span className="font-medium text-slate-600 whitespace-nowrap">图层开关</span>
           {isStent ? (
@@ -391,9 +492,9 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
           )}
         </div>
 
-        {/* Optical Magnification & Calibration Readout */}
+        {/* Optical Magnification, Calibration & Fullscreen Exit */}
         <div className="flex items-center gap-2 font-mono tabular-nums text-[11px] text-slate-500">
-          <span>物镜 {effectiveObjective}x</span>
+          <span className="font-semibold text-slate-800">物镜 {effectiveObjective}x</span>
           <span aria-hidden="true">·</span>
           <span>标尺 {slide.mpp.toFixed(3)} μm/px</span>
           {cursorCoord && (
@@ -404,18 +505,28 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
               </span>
             </>
           )}
+          {isFullscreen && (
+            <button
+              type="button"
+              onClick={() => setIsFullscreen(false)}
+              className="ml-2 inline-flex items-center gap-1 px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded font-sans text-xs font-medium whitespace-nowrap"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              退出全屏 (Esc)
+            </button>
+          )}
         </div>
       </div>
 
       {/* Main Optical Viewport Stage */}
       <div
         ref={stageRef}
-        onWheel={handleWheel}
+        onDoubleClick={handleStageDoubleClick}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerLeave={handlePointerUp}
-        className={`relative flex-1 overflow-hidden select-none bg-slate-950 ${
+        className={`relative flex-1 min-h-[340px] overflow-hidden select-none bg-slate-950 ${
           toolMode === 'measure'
             ? 'cursor-crosshair'
             : toolMode === 'contour'
@@ -431,7 +542,10 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
             transition: isAnimatingView ? 'transform 380ms cubic-bezier(0.16, 1, 0.3, 1)' : 'none',
           }}
         >
-          <div className="relative aspect-[4/3] max-h-full max-w-full w-full flex items-center justify-center">
+          <div
+            className="relative shrink-0 flex items-center justify-center"
+            style={{ width: `${fittedBox.width}px`, height: `${fittedBox.height}px` }}
+          >
             {!imgError ? (
               <img
                 src={slide.image_url}
@@ -758,7 +872,11 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
             <div className="absolute top-3 right-3 bg-slate-900/85 text-white text-[11px] px-2.5 py-1 rounded font-medium">
               右侧：原始高倍显微切片
             </div>
-            <div className="absolute bottom-14 left-1/2 -translate-x-1/2 pointer-events-auto bg-slate-900/90 px-3 py-1.5 rounded flex items-center gap-3 text-white text-xs">
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="absolute bottom-14 left-1/2 -translate-x-1/2 pointer-events-auto bg-slate-900/90 px-3 py-1.5 rounded flex items-center gap-3 text-white text-xs"
+            >
               <span className="whitespace-nowrap">分屏卷帘对比</span>
               <input
                 type="range"
@@ -775,7 +893,11 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
 
         {/* Live Contour Dragging HUD */}
         {toolMode === 'contour' && (
-          <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 bg-slate-900/92 text-white px-3 py-2 rounded text-xs">
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 bg-slate-900/92 text-white px-3 py-2 rounded text-xs"
+          >
             <div className="flex items-center gap-2">
               <span>编辑轮廓：</span>
               {(isStent
@@ -840,42 +962,66 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
           />
         </div>
 
-        {/* Bottom-right Zoom Quick Controls */}
-        <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-slate-900/85 p-1 rounded">
+        {/* Bottom-right Zoom, Magnification Presets, Reset & Fullscreen Controls */}
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute bottom-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 p-1 rounded shadow-lg"
+        >
+          {/* Quick Optical Magnification Presets */}
+          {[
+            { label: '10x', z: 1 },
+            { label: '20x', z: 2 },
+            { label: '40x', z: 4 },
+          ].map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              title={`切换至 ${preset.label} 物镜倍率`}
+              onClick={() => zoomToLevel(preset.z, true)}
+              className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded transition-colors ${
+                Math.abs(zoom - preset.z) < 0.25
+                  ? 'bg-blue-600 text-white font-semibold'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-700'
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+          <span className="w-px h-4 bg-slate-700 mx-0.5" aria-hidden="true" />
           <button
             type="button"
-            title="放大"
-            onClick={() => setZoom((z) => Math.min(4.8, Number((z * 1.25).toFixed(2))))}
+            title="放大 (或滚轮上滚)"
+            onClick={() => zoomToLevel(zoom * 1.3, true)}
             className="p-1.5 text-slate-200 hover:text-white hover:bg-slate-700 rounded"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
           <button
             type="button"
-            title="缩小"
-            onClick={() =>
-              setZoom((z) => {
-                const next = Math.max(1, Number((z / 1.25).toFixed(2)));
-                if (next === 1) setPan({ x: 0, y: 0 });
-                return next;
-              })
-            }
+            title="缩小 (或滚轮下滚)"
+            onClick={() => zoomToLevel(zoom / 1.3, true)}
             className="p-1.5 text-slate-200 hover:text-white hover:bg-slate-700 rounded"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
           <button
             type="button"
-            title="复位全景"
-            onClick={() => {
-              setIsAnimatingView(true);
-              setZoom(1);
-              setPan({ x: 0, y: 0 });
-              window.setTimeout(() => setIsAnimatingView(false), 380);
-            }}
+            title="复位全景 (1:1)"
+            onClick={resetViewport}
             className="p-1.5 text-slate-200 hover:text-white hover:bg-slate-700 rounded"
           >
-            <Maximize2 className="w-4 h-4" />
+            <RotateCcw className="w-4 h-4" />
+          </button>
+          <span className="w-px h-4 bg-slate-700 mx-0.5" aria-hidden="true" />
+          <button
+            type="button"
+            title={isFullscreen ? '退出全屏阅片 (Esc)' : '全屏阅片'}
+            onClick={() => setIsFullscreen((f) => !f)}
+            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-white bg-slate-800 hover:bg-blue-600 rounded transition-colors whitespace-nowrap"
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{isFullscreen ? '退出全屏' : '全屏'}</span>
           </button>
         </div>
       </div>

@@ -804,7 +804,24 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
 
             {exportInfo && (
               <div className="space-y-2 pt-2 border-t border-slate-200">
-                <div className="text-[11px] font-semibold text-slate-700">点击逐项下载核验文件：</div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">点击逐项或一键下载核验文件：</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      Object.entries(exportInfo.files).forEach(([name, content], idx) => {
+                        window.setTimeout(() => downloadTextFile(name, content), idx * 120);
+                      });
+                      window.setTimeout(
+                        () => downloadTextFile('poc_bundle.sha256', exportInfo.sha256FileText, 'text/plain;charset=utf-8'),
+                        500,
+                      );
+                    }}
+                    className="text-[11px] font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                  >
+                    一键下载全套 5 文件
+                  </button>
+                </div>
                 <div className="grid grid-cols-1 gap-1.5">
                   {Object.entries(exportInfo.files).map(([name, content]) => (
                     <button
