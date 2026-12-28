@@ -132,6 +132,15 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
   };
 
   const tools = (manifestData?.tools as Array<{ name: string; access: string; family: string; blockedRoles: string[] }>) ?? [];
+  const agents =
+    (manifestData?.agents as Array<{
+      id: string;
+      kind: string;
+      role: string;
+      executionIdentityMode: string;
+      stages: string[];
+      boundTools: string[];
+    }>) ?? [];
 
   return (
     <div className="max-w-[1440px] mx-auto px-6 py-5 space-y-6">
@@ -414,19 +423,46 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
         </div>
       </div>
 
-      {/* Section 3: Live Plugin Manifest 1.1 & Dynamic MCP Tool Matrix */}
+      {/* Section 3: Live Plugin Manifest 1.1, Built-in Agent Blueprints & Dynamic MCP Tool Matrix */}
       <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-blue-700" />
             <h3 className="text-sm font-semibold text-slate-900">
-              openbot-plugin/1.1 动态工具矩阵与工作标准基线 (共 {tools.length} 项注册工具)
+              openbot-plugin/1.1 内置数字员工蓝图 ({agents.length}) 与动态 MCP 工具矩阵 ({tools.length})
             </h3>
           </div>
           <span className="font-mono text-[11px] text-slate-500">
-            标准版本：{String((standardsData as { version?: string } | null)?.version ?? '1.2.0')} · ISO 10993-6:2026 & GB/T 16886.6-2022
+            MCP 2025-03-26 Streamable HTTP · 标准版本：{String((standardsData as { version?: string } | null)?.version ?? '1.2.0')}
           </span>
         </div>
+
+        {agents.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 border-b border-slate-200 bg-slate-50/40">
+            {agents.map((ag) => (
+              <div key={ag.id} className="bg-white border border-slate-200 rounded p-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">{ag.role}</span>
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                      ag.executionIdentityMode === 'HUMAN_ON_BEHALF_OF'
+                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {ag.executionIdentityMode}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-500">
+                  {ag.id} · {ag.stages.join(', ')}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  绑定工具数：<span className="font-mono font-semibold text-slate-900">{ag.boundTools?.length ?? 0}</span> 项（含完整 JSON Schema 与 System Prompt 模板）
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">

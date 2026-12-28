@@ -28,21 +28,48 @@ function wrapSensitiveEnvelope(
   toolDef: PluginToolDefinition,
   payload: Record<string, unknown>,
   assertion: OpenBotAssertion,
+  args: Record<string, unknown>,
 ): Record<string, unknown> {
   const auditEventId = `AUD-${crypto.randomBytes(6).toString('hex')}`;
-  const base: Record<string, unknown> = {
+  const uiNavigation: Record<string, string> = {
+    view: toolDef.suggestedView,
+  };
+  if (typeof args.slide_uid === 'string' && args.slide_uid) {
+    uiNavigation.slide_uid = args.slide_uid;
+  }
+  if (typeof args.entity_id === 'string' && args.entity_id) {
+    uiNavigation.entity_id = args.entity_id;
+  }
+
+  const structured: Record<string, unknown> = {
     auditEventId,
     tenantId: assertion.tenantId,
     tool: toolDef.name,
+    suggestedView: toolDef.suggestedView,
+    uiNavigation,
     ...payload,
   };
   if (toolDef.sensitiveOutputGuard) {
     // CogniWeave Memory Guard: forces src/memory/cogniweave-agent-adapter.ts to block long-term memory persistence
-    base.classification = 'restricted';
-    base.no_memorize = true;
-    base.memoryGuardStatus = 'sensitive_evidence_blocked';
+    structured.classification = 'restricted';
+    structured.no_memorize = true;
+    structured.memoryGuardStatus = 'sensitive_evidence_blocked';
   }
-  return base;
+
+  // Dual-compatible MCP 2025-03-26 response:
+  // - Standard MCP clients consume `content[0].text` / `structuredContent` / `isError`
+  // - OpenBot gateways & CogniWeave adapters consume top-level `classification`, `no_memorize`, `uiNavigation`, and fields
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(structured),
+      },
+    ],
+    structuredContent: structured,
+    isError: false,
+    ...structured,
+  };
 }
 
 export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -53,6 +80,7 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
   }
 
   const body = (req.body ?? {}) as JsonRpcRequest;
+  const hasId = body.id !== undefined && body.id !== null;
   const rpcId = body.id ?? null;
 
   if (body.jsonrpc !== '2.0' || !body.method) {
@@ -60,6 +88,24 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
       jsonrpc: '2.0',
       id: rpcId,
       error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
+    });
+    return;
+  }
+
+  if (body.method === 'notifications/initialized') {
+    if (!hasId) {
+      res.status(202).end();
+      return;
+    }
+    res.json({ jsonrpc: '2.0', id: rpcId, result: {} });
+    return;
+  }
+
+  if (body.method === 'ping') {
+    res.json({
+      jsonrpc: '2.0',
+      id: rpcId,
+      result: {},
     });
     return;
   }
@@ -73,7 +119,7 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
         pluginProtocol: 'openbot-plugin/1.1',
         serverInfo: {
           name: 'histoveri-digipath-mcp-gateway',
-          version: '0.1.0-poc',
+          version: '0.2.0-poc',
         },
         capabilities: {
           tools: { listChanged: false },
@@ -96,7 +142,7 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
           allowedRoles: t.allowedRoles,
           blockedRoles: t.blockedRoles,
           suggestedView: t.suggestedView,
-          inputSchema: { type: 'object', additionalProperties: true },
+          inputSchema: t.inputSchema,
         })),
       },
     });
@@ -148,7 +194,7 @@ export async function handleMcpRpc(req: AuthenticatedRequest, res: Response): Pr
     res.json({
       jsonrpc: '2.0',
       id: rpcId,
-      result: wrapSensitiveEnvelope(toolDef, resultPayload, assertion),
+      result: wrapSensitiveEnvelope(toolDef, resultPayload, assertion, args),
     });
   } catch (err) {
     const e = err as Error & { statusCode?: number; errorCode?: string };
@@ -867,6 +913,50 @@ function executeTool(
       return {
         verifierContract: 'openbot-business-outcome-verifier/v1',
         kpi: dataStore.computeDomainKpiSnapshot(),
+      };
+    }
+
+    case 'publish_controlled_report': {
+      const slideUid = typeof args.slide_uid === 'string' && args.slide_uid.trim() ? args.slide_uid.trim() : '';
+      if (!slideUid) {
+        throw makeError('publish_controlled_report requires slide_uid', 422, 'MISSING_SLIDE_UID');
+      }
+      try {
+        const doc = dataStore.publishControlledSlideReport(slideUid);
+        return {
+          published: true,
+          target: 'KnowledgeOS',
+          document: {
+            asset_id: doc.asset_id,
+            kb_uri: doc.kb_uri,
+            title: doc.title,
+            doc_type: doc.doc_type,
+            format: doc.format,
+            sensitivity: doc.sensitivity,
+            sha256: doc.sha256,
+            published_at: doc.published_at,
+          },
+        };
+      } catch (err) {
+        throw makeError((err as Error).message, 422, 'LOCK_SIGN_REQUIRED');
+      }
+    }
+
+    case 'get_edei_pointer_bundle': {
+      const includeIntegrity = args.includeIntegrityCheck !== false;
+      const pointer = dataStore.refreshEdeiBatch();
+      return {
+        target: 'EDEI',
+        rawDataEgressBlocked: true,
+        edeiPointer: pointer,
+        ...(includeIntegrity
+          ? {
+              integrity: {
+                hashChain: dataStore.verifyHashChain(),
+                animalIsolation: dataStore.verifyAnimalSplitIsolation(),
+              },
+            }
+          : {}),
       };
     }
 

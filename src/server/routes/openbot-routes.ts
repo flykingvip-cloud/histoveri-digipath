@@ -67,6 +67,15 @@ export function createOpenBotRouter(): Router {
     (req: AuthenticatedRequest, res: Response) => {
       const tenantId = req.openbot!.tenantId;
       const existing = dataStore.tenantProvisions.get(tenantId);
+      const manifest = buildPluginManifest();
+      const provisionedAgents = manifest.agents.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        role: a.role,
+        executionIdentityMode: a.executionIdentityMode,
+        boundToolsCount: a.boundTools.length,
+        status: 'READY_FOR_HOST_BINDING',
+      }));
 
       if (existing && existing.provisioned) {
         // Copy-on-Write (CoW): Preserve existing tenant-approved customizations!
@@ -74,6 +83,8 @@ export function createOpenBotRouter(): Router {
           idempotent: true,
           cowPreserved: true,
           provisioning: existing,
+          provisionedAgents,
+          mcpServerRegistration: manifest.mcpServerConfig,
           message: '租户已装配；CoW 保护生效，完整保留企业已核准的定制阈值与覆写配置。',
         });
         return;
@@ -101,6 +112,8 @@ export function createOpenBotRouter(): Router {
         idempotent: false,
         cowPreserved: true,
         provisioning: created,
+        provisionedAgents,
+        mcpServerRegistration: manifest.mcpServerConfig,
       });
     },
   );
@@ -208,31 +221,68 @@ export function createOpenBotRouter(): Router {
       };
     };
 
-    // Gate 1: Manifest self-description & Idempotent CoW auto-provision
+    // Gate 1: Manifest self-description, MCP 2025-03-26 Handshake, Agent Blueprints & Idempotent CoW auto-provision
     const manifest = buildPluginManifest();
     const manifestVal = validateIndustryPluginManifest(manifest);
+    const adminHeaders = makeSignedHeaders({ roles: ['TENANT_ADMIN'] });
     const provRes = await fetch(`${baseUrl}/api/integration/openbot/plugin/provisioning/auto-provision`, {
       method: 'POST',
-      headers: makeSignedHeaders({ roles: ['TENANT_ADMIN'] }),
+      headers: adminHeaders,
       body: JSON.stringify({ tenantId: DEFAULT_TENANT_ID }),
     });
-    const provJson = (await provRes.json()) as { idempotent?: boolean; cowPreserved?: boolean };
+    const provJson = (await provRes.json()) as {
+      idempotent?: boolean;
+      cowPreserved?: boolean;
+      provisionedAgents?: Array<{ id: string }>;
+    };
+
+    const initNotifRes = await fetch(`${baseUrl}/api/mcp/rpc`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    const pingRes = await fetch(`${baseUrl}/api/mcp/rpc`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'ping-1', method: 'ping' }),
+    });
+    const toolsListRes = await fetch(`${baseUrl}/api/mcp/rpc`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'tl-1', method: 'tools/list' }),
+    });
+    const toolsListJson = (await toolsListRes.json()) as {
+      result?: { tools?: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }> };
+    };
+    const listedTools = toolsListJson.result?.tools ?? [];
+    const allToolsHaveSchema =
+      listedTools.length >= 17 &&
+      listedTools.every((t) => t.inputSchema?.properties && Object.keys(t.inputSchema.properties).length > 0);
+
+    const g1Checks = [
+      {
+        name: 'validateIndustryPluginManifest() 协议与数字员工蓝图校验',
+        passed: manifestVal.valid,
+        detail: manifestVal.valid
+          ? `openbot-plugin/1.1 全部 ${manifest.tools.length} 项工具、3 个数字员工蓝图与 5 阶段校验通过`
+          : manifestVal.errors.join('; '),
+      },
+      {
+        name: 'MCP 2025-03-26 握手 (notifications/initialized + ping) 与完整 inputSchema',
+        passed: initNotifRes.status === 202 && pingRes.ok && allToolsHaveSchema,
+        detail: `notif=${initNotifRes.status}, ping=${pingRes.status}, schemaTools=${listedTools.length}`,
+      },
+      {
+        name: 'auto-provision 幂等装配与 CoW 保留租户定制',
+        passed: provRes.ok && provJson.cowPreserved === true && (provJson.provisionedAgents?.length ?? 0) >= 3,
+        detail: `HTTP ${provRes.status} · cowPreserved=${String(provJson.cowPreserved)} · agents=${provJson.provisionedAgents?.length ?? 0}`,
+      },
+    ];
     results.push({
       gateId: 'GATE-1',
-      gateName: '门禁 1 · Manifest 自描述与动态校验 (CoW)',
-      passed: manifestVal.valid && provRes.ok && provJson.cowPreserved === true,
-      checks: [
-        {
-          name: 'validateIndustryPluginManifest() 协议契约校验',
-          passed: manifestVal.valid,
-          detail: manifestVal.valid ? 'openbot-plugin/1.1 全部 15 项工具与 5 阶段校验通过' : manifestVal.errors.join('; '),
-        },
-        {
-          name: 'auto-provision 幂等装配与 CoW 保留租户定制',
-          passed: provRes.ok && provJson.cowPreserved === true,
-          detail: `HTTP ${provRes.status} · cowPreserved=${String(provJson.cowPreserved)}`,
-        },
-      ],
+      gateName: '门禁 1 · Manifest、MCP 协议握手与 CoW 装配校验',
+      passed: g1Checks.every((c) => c.passed),
+      checks: g1Checks,
     });
 
     // Gate 2: Security & negative authorization tests (401/403 SoD)
@@ -299,8 +349,32 @@ export function createOpenBotRouter(): Router {
       checks: g2Checks,
     });
 
-    // Gate 3: Data / Knowledge / Memory 3-layer compliance + Tombstone
-    const edei = dataStore.edeiBatches[0];
+    // Gate 3: Data / Knowledge / Memory 3-layer compliance + Stage 4 MCP Tools + Tombstone
+    const edeiBundleRes = await callRpc(
+      makeSignedHeaders({ principalId: 'cro_compliance_reporter', roles: ['BOT_WORKER'] }),
+      'get_edei_pointer_bundle',
+      { includeIntegrityCheck: true },
+    );
+    const edeiBundleJson = (await edeiBundleRes.json()) as {
+      result?: {
+        content?: Array<{ type: string; text: string }>;
+        structuredContent?: Record<string, unknown>;
+        rawDataEgressBlocked?: boolean;
+        edeiPointer?: { storageMode?: string; model_training?: boolean };
+      };
+    };
+    const edei = edeiBundleJson.result?.edeiPointer ?? dataStore.edeiBatches[0];
+    const hasStandardMcpContent =
+      Array.isArray(edeiBundleJson.result?.content) &&
+      edeiBundleJson.result?.content[0]?.type === 'text' &&
+      Boolean(edeiBundleJson.result?.structuredContent);
+
+    const unlockedPublishRes = await callRpc(
+      makeSignedHeaders({ principalId: 'cro_compliance_reporter', roles: ['BOT_WORKER'] }),
+      'publish_controlled_report',
+      { slide_uid: 'POC-STN-004' },
+    );
+
     const evidenceRes = await callRpc(
       makeSignedHeaders({ roles: ['PATHOLOGIST_R1'] }),
       'get_entity_evidence',
@@ -328,14 +402,21 @@ export function createOpenBotRouter(): Router {
 
     const g3Checks = [
       {
-        name: 'EDEI Mode C 落点 B 指针模式 + model_training=false',
-        passed: edei?.storageMode === 'mode_c_pointer_b' && edei?.model_training === false,
-        detail: `mode=${edei?.storageMode}, model_training=${String(edei?.model_training)}`,
+        name: 'EDEI Mode C 落点 B 指针工具 + MCP 双兼容返回 (content[] + structuredContent)',
+        passed:
+          edeiBundleRes.ok &&
+          edei?.storageMode === 'mode_c_pointer_b' &&
+          edei?.model_training === false &&
+          edeiBundleJson.result?.rawDataEgressBlocked === true &&
+          hasStandardMcpContent,
+        detail: `mode=${edei?.storageMode}, model_training=${String(edei?.model_training)}, mcpContent=${String(hasStandardMcpContent)}`,
       },
       {
-        name: 'KnowledgeOS 仅存受控 Markdown/A4 报告（带 asset_id / kb:// / sha256）',
-        passed: dataStore.knowledgeDocs.every((d) => d.format === 'markdown_a4' && d.kb_uri.startsWith('kb://') && d.sha256.length === 64),
-        detail: `${dataStore.knowledgeDocs.length} 篇受控文档指纹齐全，无裸 JSON/CSV 明文`,
+        name: 'KnowledgeOS 仅存受控 Markdown/A4 报告 + 未 LOCK_SIGN 拒绝发布',
+        passed:
+          unlockedPublishRes.status === 422 &&
+          dataStore.knowledgeDocs.every((d) => d.format === 'markdown_a4' && d.kb_uri.startsWith('kb://') && d.sha256.length === 64),
+        detail: `未签核发布拦截=${unlockedPublishRes.status} · ${dataStore.knowledgeDocs.length} 篇受控文档指纹齐全`,
       },
       {
         name: 'HMAC 签名 /v2/bridge:tombstone 撤权端点验证',
