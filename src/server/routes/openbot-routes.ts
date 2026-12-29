@@ -1,10 +1,21 @@
 import { Router, type Request, type Response } from 'express';
-import type { GateCheckResult, OpenBotAssertion, Point2D, ReasonCode } from '../../shared/types.ts';
+import fs from 'fs';
+import path from 'path';
+import type {
+  DatasetSplit,
+  GateCheckResult,
+  OpenBotAssertion,
+  Point2D,
+  ReasonCode,
+  SlideCategory,
+} from '../../shared/types.ts';
 import {
   requireOpenBotAuth,
   signHmacBody,
   signOpenBotAssertion,
+  signTileToken,
   verifyHmacBody,
+  verifyTileToken,
   type AuthenticatedRequest,
 } from '../auth/openbot-assertion.ts';
 import {
@@ -782,11 +793,258 @@ export function createOpenBotRouter(): Router {
     res.json({ ok: true, message: 'DEMO_SEED_MODE 演示数据已重置为初始状态（含 S07 预设红线）' });
   });
 
-  // DZI XML descriptor for OpenSeadragon compatibility
+  // =========================================================================
+  // Phase 1 Original Slide Ingestion Pipeline (Watch Folder + Lightweight Upload)
+  // =========================================================================
+
+  const canIngestSlides = (assertion: OpenBotAssertion): boolean =>
+    !assertion.roles.every((r) => r === 'QA_AUDITOR') && !assertion.roles.includes('EXTERNAL_SPONSOR');
+
+  const VALID_SPLITS = new Set<DatasetSplit>(['CALIBRATION', 'BLIND_TEST']);
+  const VALID_CATEGORIES = new Set<SlideCategory>([
+    'STENT_HARD_TISSUE',
+    'COLLAGEN_SOFT_TISSUE',
+    'LYMPH_NODE_DRAINING',
+    'COLLAGEN_POLARIZED',
+  ]);
+
+  router.get('/api/ingest/inbox', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    const assertion = req.openbot!;
+    if (!canIngestSlides(assertion)) {
+      res.status(403).json({
+        error: 'FORBIDDEN_SOD',
+        message: 'SoD 拦截 (403)：只读审计员或外部合作方禁止访问原片入组目录。',
+      });
+      return;
+    }
+    const candidates = dataStore.scanInboxDirectory();
+    res.json({
+      runMode: dataStore.runMode,
+      inboxDir: dataStore.getInboxDir(),
+      candidates,
+    });
+  });
+
+  router.post('/api/ingest/register', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    const assertion = req.openbot!;
+    if (!canIngestSlides(assertion)) {
+      res.status(403).json({
+        error: 'FORBIDDEN_SOD',
+        message: 'SoD 拦截 (403)：只读审计员或外部合作方禁止导入原片。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawFileName = String(body.fileName ?? '').trim();
+    const safeFileName = path.basename(rawFileName);
+    if (!safeFileName || safeFileName !== rawFileName || safeFileName.includes('..')) {
+      res.status(400).json({ error: 'INVALID_FILENAME', message: '非法原片文件名（禁止包含路径穿越字符）。' });
+      return;
+    }
+
+    const split = String(body.dataset_split ?? 'BLIND_TEST') as DatasetSplit;
+    const category = String(body.category ?? 'STENT_HARD_TISSUE') as SlideCategory;
+    if (!VALID_SPLITS.has(split) || !VALID_CATEGORIES.has(category)) {
+      res.status(422).json({ error: 'INVALID_ENUM', message: '无效的 dataset_split 或 category 枚举值。' });
+      return;
+    }
+
+    const ext = path.extname(safeFileName).slice(1).toUpperCase() || 'SVS';
+    try {
+      const result = dataStore.ingestSlide({
+        slide_uid: String(body.slide_uid ?? ''),
+        tenant_id: assertion.tenantId,
+        animal_uid: String(body.animal_uid ?? ''),
+        dataset_split: split,
+        category,
+        specimen_label: String(body.specimen_label ?? ''),
+        stain: String(body.stain ?? ''),
+        mpp: Number(body.mpp ?? 0.452),
+        oblique_axis_ratio: Number(body.oblique_axis_ratio ?? 1.08),
+        source_format: ext,
+        render_source: 'DZI_PYRAMID',
+        sourceFileName: safeFileName,
+        actorId: assertion.principalId,
+        actorRole: assertion.roles[0],
+        forbiddenPiiPatterns: COLLABORATION_STANDARDS.stageDeliverableSchema.forbiddenPiiPatterns,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(422).json({ error: 'INGEST_REJECTED', message: (err as Error).message });
+    }
+  });
+
+  router.post('/api/ingest/upload-light', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    const assertion = req.openbot!;
+    if (!canIngestSlides(assertion)) {
+      res.status(403).json({
+        error: 'FORBIDDEN_SOD',
+        message: 'SoD 拦截 (403)：只读审计员或外部合作方禁止上传原片。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const dataUrl = String(body.imageDataBase64 ?? '').trim();
+    if (!dataUrl) {
+      res.status(400).json({ error: 'MISSING_IMAGE', message: '请选择要上传的脱敏显微图像文件。' });
+      return;
+    }
+
+    const base64Body = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl;
+    const buffer = Buffer.from(base64Body, 'base64');
+    const MAX_BYTES = 15 * 1024 * 1024;
+    if (buffer.length < 32 || buffer.length > MAX_BYTES) {
+      res.status(413).json({
+        error: 'INVALID_IMAGE_SIZE',
+        message: '轻量直传图像大小须在 32B – 15MB 之间；大容量 WSI（>15MB）请走本地 Watch Folder 目录扫描通道。',
+      });
+      return;
+    }
+
+    // Validate binary image magic bytes (JPEG, PNG, WebP)
+    let detectedExt: 'jpg' | 'png' | 'webp' | null = null;
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      detectedExt = 'jpg';
+    } else if (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    ) {
+      detectedExt = 'png';
+    } else if (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      detectedExt = 'webp';
+    }
+
+    if (!detectedExt) {
+      res.status(415).json({
+        error: 'UNSUPPORTED_IMAGE_FORMAT',
+        message: '仅支持真实 PNG / JPEG / WebP 显微图像；专业扫描仪 .svs/.ndpi/.kfb 原片请走 Watch Folder 通道。',
+      });
+      return;
+    }
+
+    const split = String(body.dataset_split ?? 'BLIND_TEST') as DatasetSplit;
+    const category = String(body.category ?? 'COLLAGEN_POLARIZED') as SlideCategory;
+    if (!VALID_SPLITS.has(split) || !VALID_CATEGORIES.has(category)) {
+      res.status(422).json({ error: 'INVALID_ENUM', message: '无效的 dataset_split 或 category 枚举值。' });
+      return;
+    }
+
+    const rawName = path.basename(String(body.fileName ?? `light.${detectedExt}`));
+    try {
+      const result = dataStore.ingestSlide({
+        slide_uid: String(body.slide_uid ?? ''),
+        tenant_id: assertion.tenantId,
+        animal_uid: String(body.animal_uid ?? ''),
+        dataset_split: split,
+        category,
+        specimen_label: String(body.specimen_label ?? ''),
+        stain: String(body.stain ?? ''),
+        mpp: Number(body.mpp ?? 0.254),
+        oblique_axis_ratio: Number(body.oblique_axis_ratio ?? 1.05),
+        source_format: detectedExt.toUpperCase(),
+        render_source: 'STATIC_IMAGE',
+        sourceFileName: rawName,
+        pixel_width: Number(body.pixel_width) > 0 ? Math.round(Number(body.pixel_width)) : 4000,
+        pixel_height: Number(body.pixel_height) > 0 ? Math.round(Number(body.pixel_height)) : 3000,
+        uploadedBuffer: buffer,
+        uploadedExt: detectedExt,
+        actorId: assertion.principalId,
+        actorRole: assertion.roles[0],
+        forbiddenPiiPatterns: COLLABORATION_STANDARDS.stageDeliverableSchema.forbiddenPiiPatterns,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(422).json({ error: 'INGEST_REJECTED', message: (err as Error).message });
+    }
+  });
+
+  // =========================================================================
+  // Short-Lived HMAC-SHA256 Tile Ticket & Vaulted Image Delivery
+  // =========================================================================
+
+  router.post('/api/tiles/:slideId/ticket', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    const assertion = req.openbot!;
+    if (assertion.roles.includes('EXTERNAL_SPONSOR')) {
+      res.status(403).json({
+        error: 'FORBIDDEN_SOD',
+        message: 'SoD 拦截 (403)：外部合作方禁止申请原片瓦片访问票据。',
+      });
+      return;
+    }
+
+    const slideId = String(req.params.slideId ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+    const slide = dataStore.slides.find((s) => s.slide_uid === slideId);
+    if (!slide) {
+      res.status(404).json({ error: 'SLIDE_NOT_FOUND', message: `切片 ${slideId} 不存在` });
+      return;
+    }
+    if (slide.tenant_id !== assertion.tenantId) {
+      res.status(403).json({ error: 'FORBIDDEN_CROSS_TENANT', message: '跨租户瓦片票据申请被拦截。' });
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec = nowSec + 15 * 60; // 15-minute short-lived tile ticket
+    const tileToken = signTileToken({
+      tenantId: assertion.tenantId,
+      principalId: assertion.principalId,
+      slideId,
+      iat: nowSec,
+      exp: expSec,
+    });
+
+    res.json({
+      slideId,
+      tileToken,
+      expiresAt: new Date(expSec * 1000).toISOString(),
+      dziUrl: `/api/tiles/${slideId}.dzi?tile_token=${encodeURIComponent(tileToken)}`,
+      imageUrl: slide.image_url.startsWith('/api/tiles/')
+        ? `${slide.image_url}?tile_token=${encodeURIComponent(tileToken)}`
+        : slide.image_url,
+    });
+  });
+
+  // Strictly HMAC-ticket-protected vaulted image endpoint for uploaded lightweight slides
+  router.get('/api/tiles/:slideId/image', (req: Request, res: Response) => {
+    const slideId = String(req.params.slideId ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+    const token = typeof req.query.tile_token === 'string' ? req.query.tile_token : undefined;
+    const verified = verifyTileToken(token, slideId);
+    if (!verified.ok) {
+      res.status(verified.code).json({ error: 'INVALID_TILE_TOKEN', message: verified.error });
+      return;
+    }
+    const found = dataStore.getUploadedSlideImagePath(slideId);
+    if (!found) {
+      res.status(404).json({ error: 'VAULT_IMAGE_NOT_FOUND', message: `未找到切片 ${slideId} 的受控原片文件` });
+      return;
+    }
+    res.setHeader('Content-Type', found.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    fs.createReadStream(found.filePath).pipe(res);
+  });
+
+  // DZI XML descriptor for OpenSeadragon compatibility (verifies tile_token if supplied)
   router.get('/api/tiles/:slideId.dzi', (req: Request, res: Response) => {
     const slideId = String(req.params.slideId ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+    if (typeof req.query.tile_token === 'string') {
+      const verified = verifyTileToken(req.query.tile_token, slideId);
+      if (!verified.ok) {
+        res.status(verified.code).json({ error: 'INVALID_TILE_TOKEN', message: verified.error });
+        return;
+      }
+    }
+    const slide = dataStore.slides.find((s) => s.slide_uid === slideId);
+    const width = slide?.pixel_width ?? 4000;
+    const height = slide?.pixel_height ?? 3000;
     res.type('application/xml').send(
-      `<?xml version="1.0" encoding="UTF-8"?>\n<Image xmlns="http://schemas.microsoft.com/deepzoom/2008" Format="jpg" Overlap="1" TileSize="256"><Size Width="4000" Height="3000" SlideId="${slideId}"/></Image>`,
+      `<?xml version="1.0" encoding="UTF-8"?>\n<Image xmlns="http://schemas.microsoft.com/deepzoom/2008" Format="jpg" Overlap="1" TileSize="256"><Size Width="${width}" Height="${height}" SlideId="${slideId}"/></Image>`,
     );
   });
 

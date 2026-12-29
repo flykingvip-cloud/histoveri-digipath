@@ -35,7 +35,17 @@ function buildFrameAncestorsCsp(): string {
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && s !== '*' && /^https?:\/\/[^\s;,'"]+$/.test(s));
-  const uniqueOrigins = Array.from(new Set(origins.length > 0 ? origins : ['https://www.openbot.love']));
+  const baseOrigins = origins.length > 0 ? origins : ['https://www.openbot.love'];
+
+  // In non-production preview environments (e.g. AI Studio Preview iframe), also permit
+  // the preview host origins so developers can inspect the workbench in-browser without
+  // weakening production (NODE_ENV=production) CSP strictness or ever using wildcard '*'.
+  const previewOrigins =
+    process.env.NODE_ENV !== 'production' && !process.env.OPENBOT_TRUSTED_ORIGINS
+      ? ['https://aistudio.google.com', 'https://*.google.com', 'https://*.usercontent.goog']
+      : [];
+
+  const uniqueOrigins = Array.from(new Set([...baseOrigins, ...previewOrigins]));
   return `frame-ancestors 'self' ${uniqueOrigins.join(' ')}`;
 }
 
@@ -65,7 +75,7 @@ async function startServer() {
   // Capture rawBody strictly for HMAC-SHA256 verification on webhook/tombstone routes
   app.use(
     express.json({
-      limit: '4mb',
+      limit: '24mb',
       verify: (req, _res, buf) => {
         (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
       },

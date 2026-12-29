@@ -3,16 +3,19 @@ import type {
   AuditTrailRow,
   ChangeRequestRecord,
   CollagenMetricRow,
+  DatasetSplit,
   DomainEventRecord,
   DomainKpiSnapshot,
   EdeiBatchPointer,
   GateCheckResult,
+  InboxSlideCandidate,
   KnowledgeDocumentRecord,
   OpenBotAssertion,
   PluginRunMode,
   Point2D,
   ReasonCode,
   SafetyRedlineAlert,
+  SlideCategory,
   SlideGeometry,
   SlideManifestRow,
   StentMetricRow,
@@ -236,3 +239,86 @@ export async function resetDemoSeedData() {
   if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
   return json;
 }
+
+export interface InboxScanResponse {
+  runMode: PluginRunMode;
+  inboxDir: string;
+  candidates: InboxSlideCandidate[];
+}
+
+export interface IngestSlideResult {
+  slide: SlideManifestRow;
+  auditEntry: AuditTrailRow;
+  fileSha256: string;
+}
+
+export interface TileTicketResponse {
+  slideId: string;
+  tileToken: string;
+  expiresAt: string;
+  dziUrl: string;
+  imageUrl: string;
+}
+
+export async function fetchInboxCandidates(): Promise<InboxScanResponse> {
+  const res = await fetch('/api/ingest/inbox', { headers: authHeaders() });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as InboxScanResponse;
+}
+
+export async function registerInboxSlide(payload: {
+  fileName: string;
+  slide_uid: string;
+  animal_uid: string;
+  dataset_split: DatasetSplit;
+  category: SlideCategory;
+  specimen_label: string;
+  stain: string;
+  mpp: number;
+  oblique_axis_ratio?: number;
+}): Promise<IngestSlideResult> {
+  const res = await fetch('/api/ingest/register', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as IngestSlideResult;
+}
+
+export async function uploadLightSlide(payload: {
+  fileName: string;
+  imageDataBase64: string;
+  pixel_width?: number;
+  pixel_height?: number;
+  slide_uid: string;
+  animal_uid: string;
+  dataset_split: DatasetSplit;
+  category: SlideCategory;
+  specimen_label: string;
+  stain: string;
+  mpp: number;
+  oblique_axis_ratio?: number;
+}): Promise<IngestSlideResult> {
+  const res = await fetch('/api/ingest/upload-light', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as IngestSlideResult;
+}
+
+export async function issueTileTicket(slideUid: string): Promise<TileTicketResponse> {
+  const res = await fetch(`/api/tiles/${encodeURIComponent(slideUid)}/ticket`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || `HTTP ${res.status}`);
+  return json as TileTicketResponse;
+}
+

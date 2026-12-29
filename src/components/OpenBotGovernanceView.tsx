@@ -14,6 +14,13 @@ import {
   reviewChangeRequest,
   type WorkbenchStatePayload,
 } from '../client/api';
+import {
+  formatEventTypeZh,
+  formatGovernanceStatusZh,
+  formatJobTypeZh,
+  formatLocalClinicalTime,
+  formatRoleZh,
+} from '../client/clinical-labels';
 import type { GateCheckResult } from '../shared/types';
 
 interface OpenBotGovernanceViewProps {
@@ -164,10 +171,10 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 bg-slate-50 border-b border-slate-200">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              OpenBot 交付前 6 大强制验收门禁自动化自检 (/api/integration/openbot/plugin/self-test)
+              OpenBot 交付前 6 大强制验收门禁自动化自检
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              实时发起真实 HTTP / HMAC-SHA256 / JSON-RPC 2.0 负向越权、三层归口、撤权屏障与哈希链验证
+              实时执行越权拦截（401/403）、数据三层隔离、撤权屏障与审计哈希链全量验证
             </p>
           </div>
           <button
@@ -184,7 +191,7 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
         <div className="p-4">
           {!gateResults ? (
             <div className="py-8 text-center text-xs text-slate-500">
-              点击右上角按钮即可对 Manifest、401/403 越权矩阵、EDEI/KnowledgeOS/CogniWeave 三层合规、Schema 校验、KPI 及 CSV 哈希链执行全量实测。
+              点击右上角按钮即可对协议清单、越权拦截矩阵、数据与知识库三层隔离、KPI 及审计哈希链执行全量实测。
             </div>
           ) : (
             <div className="space-y-4">
@@ -202,8 +209,8 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  执行时间：{gateResults.executedAt} · Origin 白名单丢弃未授权 postMessage：{droppedUntrustedPostMessages} 次
+                <div className="text-[11px] text-slate-500">
+                  执行时间：<span className="font-mono">{formatLocalClinicalTime(gateResults.executedAt, true)}</span> · 拦截未授权跨源消息：{droppedUntrustedPostMessages} 次
                 </div>
               </div>
 
@@ -278,15 +285,16 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
                     </div>
                   </div>
                   <span
-                    className={`font-mono text-[11px] font-semibold whitespace-nowrap ${
+                    className={`text-[11px] font-semibold whitespace-nowrap ${
                       cr.status === 'APPROVED_COW'
                         ? 'text-emerald-700'
                         : cr.status === 'REJECTED'
                           ? 'text-rose-700'
                           : 'text-amber-700'
                     }`}
+                    title={`状态编码：${cr.status}`}
                   >
-                    {cr.status}
+                    {formatGovernanceStatusZh(cr.status).zh}
                   </span>
                 </div>
 
@@ -367,28 +375,29 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
 
           <div className="p-4 space-y-4 text-xs flex-1">
             <div>
-              <div className="font-semibold text-slate-700 mb-2">领域事件流与死信队列 (poll_domain_events)</div>
+              <div className="font-semibold text-slate-700 mb-2">领域事件流与待重放异常队列</div>
               <div className="divide-y divide-slate-100 border border-slate-200 rounded max-h-44 overflow-y-auto">
                 {[...state.domainEvents].reverse().map((ev) => (
                   <div key={ev.eventId} className="px-3 py-2 flex items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-mono text-[11px] font-semibold text-slate-800 truncate">
-                        {ev.eventId} · {ev.eventType}
+                      <div className="text-xs font-medium text-slate-800 truncate" title={`${ev.eventId} · ${ev.eventType}`}>
+                        {formatEventTypeZh(ev.eventType)}
                       </div>
                       <div className="text-[11px] text-slate-500 font-mono">
-                        {ev.slideUid} · {ev.stageId}
+                        {ev.slideUid} · {ev.eventId}
                       </div>
                     </div>
                     <span
-                      className={`font-mono text-[11px] font-semibold shrink-0 ${
+                      className={`text-[11px] font-semibold shrink-0 ${
                         ev.status === 'DEAD_LETTER'
                           ? 'text-rose-700'
                           : ev.status === 'REPLAYED'
                             ? 'text-blue-700'
                             : 'text-emerald-700'
                       }`}
+                      title={`事件状态：${ev.status}`}
                     >
-                      {ev.status}
+                      {formatGovernanceStatusZh(ev.status).zh}
                     </span>
                   </div>
                 ))}
@@ -396,21 +405,21 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
             </div>
 
             <div>
-              <div className="font-semibold text-slate-700 mb-2">异步作业记录 (submit_async_job)</div>
+              <div className="font-semibold text-slate-700 mb-2">异步定量推理作业</div>
               {state.asyncJobs.length === 0 ? (
                 <div className="text-[11px] text-slate-500 border border-dashed border-slate-200 rounded p-3 text-center">
-                  尚无手动触发的异步作业；点击右上角“触发异步定量”即可实时观察 QUEUED → RUNNING → SUCCEEDED。
+                  尚无手动触发的异步作业；点击右上角“触发异步定量”即可观察排队、执行到完成的完整进度。
                 </div>
               ) : (
                 <div className="space-y-2 max-h-40 overflow-y-auto">
                   {state.asyncJobs.map((job) => (
-                    <div key={job.jobId} className="p-2.5 bg-slate-50 border border-slate-200 rounded font-mono text-[11px]">
+                    <div key={job.jobId} className="p-2.5 bg-slate-50 border border-slate-200 rounded text-[11px]">
                       <div className="flex items-center justify-between font-semibold">
-                        <span className="text-slate-900">
-                          {job.jobId} · {job.jobType}
+                        <span className="text-slate-900" title={`${job.jobId} · ${job.jobType}`}>
+                          {formatJobTypeZh(job.jobType)}
                         </span>
                         <span className={job.status === 'SUCCEEDED' ? 'text-emerald-700' : 'text-blue-700'}>
-                          {job.status} ({job.progressPct}%)
+                          {formatGovernanceStatusZh(job.status).zh} ({job.progressPct}%)
                         </span>
                       </div>
                       <div className="text-slate-500 mt-1 truncate">{job.logs[job.logs.length - 1]}</div>
@@ -444,20 +453,19 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-slate-900">{ag.role}</span>
                   <span
-                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-                      ag.executionIdentityMode === 'HUMAN_ON_BEHALF_OF'
-                        ? 'bg-blue-50 text-blue-800 border-blue-200'
-                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    className={`text-[11px] font-medium ${
+                      ag.executionIdentityMode === 'HUMAN_ON_BEHALF_OF' ? 'text-blue-700' : 'text-slate-600'
                     }`}
+                    title={`执行身份模式：${ag.executionIdentityMode}`}
                   >
-                    {ag.executionIdentityMode}
+                    {formatGovernanceStatusZh(ag.executionIdentityMode).zh}
                   </span>
                 </div>
                 <div className="font-mono text-[11px] text-slate-500">
-                  {ag.id} · {ag.stages.join(', ')}
+                  {ag.id}
                 </div>
                 <div className="text-[11px] text-slate-600">
-                  绑定工具数：<span className="font-mono font-semibold text-slate-900">{ag.boundTools?.length ?? 0}</span> 项（含完整 JSON Schema 与 System Prompt 模板）
+                  已授权 MCP 工具：<span className="font-mono font-semibold text-slate-900">{ag.boundTools?.length ?? 0}</span> 项
                 </div>
               </div>
             ))}
@@ -468,32 +476,35 @@ export const OpenBotGovernanceView: React.FC<OpenBotGovernanceViewProps> = ({
           <table className="w-full text-left border-collapse text-xs">
             <thead className="bg-white border-b border-slate-200 text-slate-500">
               <tr>
-                <th className="py-2 px-4 font-medium">MCP 工具名 (POST /api/mcp/rpc)</th>
-                <th className="py-2 px-3 font-medium">工具族</th>
-                <th className="py-2 px-3 font-medium">读写分类</th>
-                <th className="py-2 px-4 font-medium">强阻断角色 (HTTP 403 SoD)</th>
+                <th className="py-2 px-4 font-medium">MCP 工具标识</th>
+                <th className="py-2 px-3 font-medium">工具分类</th>
+                <th className="py-2 px-3 font-medium">权限级别</th>
+                <th className="py-2 px-4 font-medium">强阻断角色（HTTP 403 SoD）</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+            <tbody className="divide-y divide-slate-100 text-[11px]">
               {tools.map((tool) => (
                 <tr key={tool.name} className="hover:bg-slate-50/70">
-                  <td className="py-1.5 px-4 font-semibold text-slate-900">{tool.name}</td>
-                  <td className="py-1.5 px-3 text-slate-600">{tool.family}</td>
+                  <td className="py-1.5 px-4 font-mono font-semibold text-slate-900">{tool.name}</td>
+                  <td className="py-1.5 px-3 font-mono text-slate-500">{tool.family}</td>
                   <td className="py-1.5 px-3">
                     <span
                       className={
                         tool.access === 'write_gate'
                           ? 'text-rose-700 font-semibold'
                           : tool.access === 'write'
-                            ? 'text-amber-700'
+                            ? 'text-amber-700 font-medium'
                             : 'text-emerald-700'
                       }
+                      title={`访问分类：${tool.access}`}
                     >
-                      {tool.access}
+                      {formatGovernanceStatusZh(tool.access).zh}
                     </span>
                   </td>
                   <td className="py-1.5 px-4 text-slate-600">
-                    {tool.blockedRoles.length > 0 ? tool.blockedRoles.join(', ') : 'NONE (按角色范围裁剪)'}
+                    {tool.blockedRoles.length > 0
+                      ? tool.blockedRoles.map((r) => formatRoleZh(r)).join('、')
+                      : '按角色权限范围动态裁剪'}
                   </td>
                 </tr>
               ))}

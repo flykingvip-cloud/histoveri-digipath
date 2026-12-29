@@ -38,6 +38,64 @@ export function verifyHmacBody(rawBody: string, signatureHex: string | undefined
   return crypto.timingSafeEqual(a, b);
 }
 
+export interface TileTicketPayload {
+  tenantId: string;
+  principalId: string;
+  slideId: string;
+  iat: number;
+  exp: number;
+}
+
+export function signTileToken(payload: TileTicketPayload): string {
+  const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`tile:${bodyB64}`)
+    .digest('base64url');
+  return `${bodyB64}.${sig}`;
+}
+
+export function verifyTileToken(
+  token: string | undefined,
+  expectedSlideId: string,
+): { ok: true; payload: TileTicketPayload } | { ok: false; code: number; error: string } {
+  if (!token || typeof token !== 'string') {
+    return { ok: false, code: 401, error: 'Missing tile_token' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return { ok: false, code: 401, error: 'Malformed tile_token' };
+  }
+  const [bodyB64, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`tile:${bodyB64}`)
+    .digest('base64url');
+  const bufProvided = Buffer.from(providedSig, 'utf8');
+  const bufExpected = Buffer.from(expectedSig, 'utf8');
+  if (bufProvided.length !== bufExpected.length || !crypto.timingSafeEqual(bufProvided, bufExpected)) {
+    return { ok: false, code: 401, error: 'Invalid tile_token HMAC signature' };
+  }
+
+  let parsed: TileTicketPayload;
+  try {
+    parsed = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8')) as TileTicketPayload;
+  } catch {
+    return { ok: false, code: 401, error: 'Corrupted tile_token payload' };
+  }
+
+  if (!parsed.tenantId || !parsed.principalId || !parsed.slideId || typeof parsed.exp !== 'number') {
+    return { ok: false, code: 401, error: 'Incomplete tile_token claims' };
+  }
+  if (parsed.exp < Math.floor(Date.now() / 1000)) {
+    return { ok: false, code: 401, error: 'tile_token has expired' };
+  }
+  if (parsed.slideId !== expectedSlideId) {
+    return { ok: false, code: 403, error: 'tile_token slideId mismatch' };
+  }
+  return { ok: true, payload: parsed };
+}
+
 export function verifyOpenBotAssertion(
   headerValue: string | undefined,
 ): { ok: true; assertion: OpenBotAssertion } | { ok: false; code: number; error: string } {

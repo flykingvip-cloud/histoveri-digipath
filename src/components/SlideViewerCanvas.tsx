@@ -432,7 +432,7 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
                   onChange={(e) => setLayers((l) => ({ ...l, struts: e.target.checked }))}
                   className="accent-slate-800"
                 />
-                <span>支架丝 Strut</span>
+                <span>支架丝标注</span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-700 whitespace-nowrap">
                 <input
@@ -1068,8 +1068,13 @@ export const SlideViewerCanvas: React.FC<SlideViewerCanvasProps> = ({
           )}
         </div>
 
-        <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
-          DZI: {slide.dzi_url} · {slide.model_version_hash.slice(0, 18)}…
+        <div
+          className="text-[11px] text-slate-500 tabular-nums truncate"
+          title={`底层瓦片描述：${slide.dzi_url}\nAI 算法模型指纹：${slide.model_version_hash}`}
+        >
+          {slide.render_source === 'STATIC_IMAGE' ? '受控本地原片' : '高清瓦片就绪'}
+          <span className="mx-1.5 text-slate-300" aria-hidden="true">·</span>
+          <span>算法版本 {slide.model_version_hash.slice(0, 12)}</span>
         </div>
       </div>
     </div>

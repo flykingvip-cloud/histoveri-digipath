@@ -18,6 +18,16 @@ import {
   tombstoneControlledReport,
   type WorkbenchStatePayload,
 } from '../client/api';
+import {
+  formatCompareMetricZh,
+  formatEntityZh,
+  formatLocalClinicalTime,
+} from '../client/clinical-labels';
+import {
+  formatCompareMetricZh,
+  formatEntityZh,
+  formatLocalClinicalTime,
+} from '../client/clinical-labels';
 
 interface AcceptanceDashboardViewProps {
   state: WorkbenchStatePayload;
@@ -224,7 +234,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
       setSelectedDocId(res.document.asset_id);
       setActionMessage({
         tone: 'ok',
-        text: `受控 A4 报告已推入 KnowledgeOS (${res.document.kb_uri})，原始明文 CSV 保留于 EDEI Mode C 指针目录。`,
+        text: `受控 A4 摘要报告已同步至知识库（${res.document.asset_id}），原始明文数据留存于企业本地隔离库。`,
       });
     } catch (err) {
       setActionMessage({ tone: 'err', text: (err as Error).message });
@@ -233,13 +243,13 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
 
   const handleTombstone = async (assetId: string) => {
     try {
-      await tombstoneControlledReport(assetId, 'POC 周期结束/客户要求立即撤权销毁，触发 HMAC-SHA256 屏障');
+      await tombstoneControlledReport(assetId, 'POC 周期结束或客户要求立即撤权销毁');
       await onRefreshState();
       const sRes = await searchKnowledgeOs(searchQuery);
       setSearchResult(sRes);
       setActionMessage({
         tone: 'ok',
-        text: `已通过 HMAC-SHA256 签名调用 POST /v2/bridge:tombstone 撤权资产 ${assetId}，KnowledgeOS 检索 100% 阻断生效。`,
+        text: `已完成资产 ${assetId} 的立即撤权销毁，知识库检索已 100% 阻断该报告可见性。`,
       });
     } catch (err) {
       setActionMessage({ tone: 'err', text: (err as Error).message });
@@ -538,13 +548,13 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
         </div>
       </div>
 
-      {/* Row 3: AI vs Expert A vs Expert B Comparison Table (with BLIND_INDEPENDENT toggle) */}
+      {/* Row 3: AI vs Expert A vs Expert B Comparison Table (with blind phase toggle) */}
       <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-50 border-b border-slate-200">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">AI 快照 vs. 专家 A vs. 专家 B 横向比对（compare_candidates）</h3>
+            <h3 className="text-sm font-semibold text-slate-900">AI 预判 vs. 双盲病理专家横向一致性比对</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              切换至 BLIND_INDEPENDENT 模式时，服务端自动屏蔽对方专家评分以防双盲污染
+              切换至「双盲独立期」时，服务端自动屏蔽另一位专家评分，防止复核期间相互影响
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded text-xs">
@@ -557,7 +567,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              揭盲仲裁期 (UNBLINDED)
+              揭盲仲裁期
             </button>
             <button
               type="button"
@@ -569,7 +579,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
               }`}
             >
               <EyeOff className="w-3.5 h-3.5" />
-              盲测独立期 (BLIND_INDEPENDENT)
+              双盲独立期
             </button>
           </div>
         </div>
@@ -577,11 +587,11 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 bg-white border-b border-slate-200 text-slate-500">
               <tr>
-                <th className="py-2 px-4 font-medium">切片 / 实体</th>
+                <th className="py-2 px-4 font-medium">切片与对象</th>
                 <th className="py-2 px-3 font-medium">评价指标</th>
-                <th className="py-2 px-3 font-medium text-right">AI_RAW 快照</th>
-                <th className="py-2 px-3 font-medium text-right">专家 A (R1)</th>
-                <th className="py-2 px-3 font-medium text-right">专家 B (R2)</th>
+                <th className="py-2 px-3 font-medium text-right">原始 AI 预判</th>
+                <th className="py-2 px-3 font-medium text-right">专家 A（主检）</th>
+                <th className="py-2 px-3 font-medium text-right">专家 B（复核）</th>
                 <th className="py-2 px-3 font-medium text-right">当前复核值</th>
                 <th className="py-2 px-4 font-medium">一致性判定</th>
               </tr>
@@ -589,17 +599,18 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
             <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
               {compareRows.map((row) => (
                 <tr key={`${row.slide_uid}-${row.entity_id}`} className="hover:bg-slate-50/80">
-                  <td className="py-2 px-4 font-semibold text-slate-800">
-                    {row.slide_uid} / {row.entity_id}
+                  <td className="py-2 px-4 font-semibold text-slate-800 whitespace-nowrap">
+                    {row.slide_uid} <span className="text-slate-400 font-sans">·</span>{' '}
+                    <span className="font-sans font-medium">{formatEntityZh(row.entity_id)}</span>
                   </td>
-                  <td className="py-2 px-3 text-slate-600">{row.metric}</td>
+                  <td className="py-2 px-3 font-sans text-slate-600">{formatCompareMetricZh(row.metric)}</td>
                   <td className="py-2 px-3 text-right text-slate-700">{row.ai_snapshot}</td>
                   <td className="py-2 px-3 text-right text-slate-800">
                     {row.expert_r1 === 'MASKED_BLIND_INDEPENDENT' ? '██ 盲态屏蔽' : row.expert_r1}
                   </td>
                   <td className="py-2 px-3 text-right text-slate-800">
                     {row.expert_r2 === 'MASKED_BLIND_INDEPENDENT' ? (
-                      <span className="text-amber-700">██ 盲态屏蔽</span>
+                      <span className="text-amber-700 font-sans">盲态屏蔽</span>
                     ) : (
                       row.expert_r2
                     )}
@@ -607,7 +618,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                   <td className="py-2 px-3 text-right font-semibold text-blue-700">{row.current_reviewed}</td>
                   <td className="py-2 px-4 font-sans">
                     {row.discordance_ge_2 ? (
-                      <span className="text-rose-700 font-medium">▲ 初始相差 ≥2 档（触发强制门禁）</span>
+                      <span className="text-rose-700 font-medium">▲ 初始相差 ≥2 档（触发强制复核）</span>
                     ) : (
                       <span className="text-emerald-700">● 一致 / 偏差 ≤1 档</span>
                     )}
@@ -625,9 +636,9 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-md flex flex-col">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">KnowledgeOS 受控 Markdown/A4 报告与秒级撤权</h3>
+              <h3 className="text-sm font-semibold text-slate-900">受控 A4 病理摘要报告与秒级撤权</h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                严禁倾倒裸 JSON/CSV 明文；仅允许已签核人类可读报告入库并支持 HMAC 签名秒级撤权
+                仅允许已终版签核的受控报告入库检索，原始切片与明文统计表留存本地且支持一键撤权销毁
               </p>
             </div>
             <div className="flex items-center gap-1.5">
@@ -640,7 +651,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                     onClick={() => handlePublishSlide(s.slide_uid)}
                     className="px-2.5 py-1 text-[11px] font-medium bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 rounded whitespace-nowrap"
                   >
-                    推入 {s.slide_uid} 摘要卡
+                    同步 {s.slide_uid} 摘要报告
                   </button>
                 ))}
             </div>
@@ -662,7 +673,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span className="truncate max-w-[220px]">{doc.title}</span>
-                  {doc.tombstoned && <span className="text-rose-400 font-mono text-[10px]">[已撤权]</span>}
+                  {doc.tombstoned && <span className="text-rose-400 text-[10px]">[已撤权]</span>}
                 </button>
               ))}
             </div>
@@ -671,28 +682,30 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
             {activeDoc && (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200 rounded text-xs">
-                  <div className="space-y-0.5 font-mono text-[11px] text-slate-600">
+                  <div className="space-y-0.5 text-[11px] text-slate-600">
                     <div>
-                      asset_id: <span className="text-slate-900 font-semibold">{activeDoc.asset_id}</span> ·{' '}
-                      <span>{activeDoc.kb_uri}</span>
+                      报告编号：<span className="font-mono text-slate-900 font-semibold">{activeDoc.asset_id}</span>
+                      <span className="mx-1.5 text-slate-300">·</span>
+                      <span className="font-mono text-slate-500" title={activeDoc.kb_uri}>受控知识库已归档</span>
                     </div>
                     <div>
-                      SHA-256: <span className="text-emerald-700">{activeDoc.sha256.slice(0, 32)}…</span>
+                      完整性指纹 (SHA-256)：<span className="font-mono text-emerald-700">{activeDoc.sha256.slice(0, 24)}…</span>
                     </div>
                   </div>
                   {activeDoc.tombstoned ? (
                     <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700">
                       <ShieldAlert className="w-4 h-4" />
-                      已撤权阻断检索 (tombstone=true)
+                      已撤权并阻断检索
                     </span>
                   ) : (
                     <button
                       type="button"
                       onClick={() => handleTombstone(activeDoc.asset_id)}
+                      title="调用签名撤权接口 /v2/bridge:tombstone"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-300 hover:bg-rose-50 rounded whitespace-nowrap"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      触发秒级撤权 (/v2/bridge:tombstone)
+                      立即撤权并阻断检索
                     </button>
                   )}
                 </div>
@@ -702,8 +715,10 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                   {activeDoc.tombstoned ? (
                     <div className="py-8 text-center text-xs text-rose-700 space-y-1">
                       <Lock className="w-5 h-5 mx-auto" />
-                      <div className="font-semibold">该受控文档已执行逻辑撤权屏障（100% 退出 KnowledgeOS 可检索范围）</div>
-                      <div className="text-slate-500">撤权时间：{activeDoc.tombstoned_at} · 原因：{activeDoc.tombstone_reason}</div>
+                      <div className="font-semibold">该受控报告已执行撤权销毁（已 100% 退出知识库可检索范围）</div>
+                      <div className="text-slate-500">
+                        撤权时间：{activeDoc.tombstoned_at ? formatLocalClinicalTime(activeDoc.tombstoned_at, true) : '—'} · 原因：{activeDoc.tombstone_reason}
+                      </div>
                     </div>
                   ) : (
                     <SafeMarkdownA4View markdown={activeDoc.markdown_content} />
@@ -718,7 +733,7 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="验证 KnowledgeOS 检索（撤权后应返回 0 命中）..."
+                      placeholder="输入关键词验证知识库检索可见性（撤权后应返回 0 命中）..."
                       className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
@@ -730,10 +745,11 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                   </button>
                 </form>
                 {searchResult && (
-                  <div className="text-[11px] font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded px-3 py-2">
-                    可检索文档 {searchResult.totalActiveDocs} 篇 · 已撤权屏蔽 {searchResult.tombstonedCount} 篇 · 本次命中{' '}
-                    <span className="font-semibold text-slate-900">{searchResult.hits.length}</span> 篇
-                    {searchResult.hits.length > 0 && ` (${searchResult.hits.map((h) => h.asset_id).join(', ')})`}
+                  <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-3 py-2">
+                    可检索报告 <span className="font-mono font-semibold text-slate-900">{searchResult.totalActiveDocs}</span> 篇 · 已撤权屏蔽{' '}
+                    <span className="font-mono font-semibold text-slate-900">{searchResult.tombstonedCount}</span> 篇 · 本次命中{' '}
+                    <span className="font-mono font-semibold text-slate-900">{searchResult.hits.length}</span> 篇
+                    {searchResult.hits.length > 0 && `（${searchResult.hits.map((h) => h.asset_id).join('、')}）`}
                   </div>
                 )}
               </div>
@@ -744,33 +760,35 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
         {/* Right: EDEI Mode C Pointer B & 4-CSV + .sha256 Bundle Export */}
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-md flex flex-col">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200">
-            <h3 className="text-sm font-semibold text-slate-900">EDEI 数据池归口与 4 表 + .sha256 校验导出</h3>
+            <h3 className="text-sm font-semibold text-slate-900">本地隔离数据池与 GLP 合规校验导出</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              openbot-data-pool-ingest/1.0 · Mode C 落点 B（明文物理不出域）
+              原始切片与统计明文物理不出域，支持一键生成 4 张标准 CSV 与 SHA-256 离线校验包
             </p>
           </div>
 
           <div className="p-4 space-y-4 text-xs flex-1">
             {edei && (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1.5 font-mono text-[11px]">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1.5 text-[11px]">
                 <div className="flex justify-between">
-                  <span className="text-slate-500">批次 ID</span>
-                  <span className="text-slate-900 font-semibold">{edei.batchId}</span>
+                  <span className="text-slate-500">归档批次编号</span>
+                  <span className="font-mono text-slate-900 font-semibold">{edei.batchId}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">落点策略</span>
-                  <span className="text-blue-700 font-semibold">{edei.storageMode} (指针模式)</span>
+                  <span className="text-slate-500">数据隔离策略</span>
+                  <span className="text-blue-700 font-semibold" title={edei.storageMode}>
+                    本地物理隔离（仅传递受控指针）
+                  </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">敏感分级 / 用途</span>
-                  <span className="text-slate-800">{edei.sensitivity} / agent_rag</span>
+                  <span className="text-slate-500">密级与授权用途</span>
+                  <span className="text-slate-800">高敏受控 · 仅限内部合规检索</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">model_training</span>
-                  <span className="text-emerald-700 font-semibold">false (默认严禁外训)</span>
+                  <span className="text-slate-500">外部模型训练授权</span>
+                  <span className="text-emerald-700 font-semibold">默认严禁用于外部模型训练</span>
                 </div>
-                <div className="pt-1 border-t border-slate-200 text-slate-600 truncate" title={edei.vpcPointerUri}>
-                  VPC 指针: {edei.vpcPointerUri}
+                <div className="pt-1 border-t border-slate-200 text-slate-500 truncate font-mono" title={edei.vpcPointerUri}>
+                  内网隔离定位：{edei.vpcPointerUri}
                 </div>
               </div>
             )}
@@ -781,12 +799,12 @@ export const AcceptanceDashboardView: React.FC<AcceptanceDashboardViewProps> = (
                 <span className="text-slate-600">SHA-256 审计哈希链校验</span>
                 <span className="inline-flex items-center gap-1 font-mono text-emerald-700 font-semibold">
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  {integrity.hashChain.valid ? `通过 (${integrity.hashChain.rowCount} 行零断链)` : '异常'}
+                  {integrity.hashChain.valid ? `通过（${integrity.hashChain.rowCount} 条零断链）` : '异常'}
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
-                <span className="text-slate-600">animal_uid 校准/盲测隔离校验</span>
-                <span className="inline-flex items-center gap-1 font-mono text-emerald-700 font-semibold">
+                <span className="text-slate-600">动物个体校准集 / 盲测集隔离校验</span>
+                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   {integrity.animalIsolation.isolated ? '零跨动物数据泄露' : '存在重叠'}
                 </span>

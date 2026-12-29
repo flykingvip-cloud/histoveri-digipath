@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Clock, ShieldCheck, X } from 'lucide-react';
 import {
+  formatEntityZh,
+  formatReasonShortZh,
+} from '../client/clinical-labels';
+import {
+  formatEntityZh,
+  formatReasonShortZh,
+} from '../client/clinical-labels';
+import {
   REASON_CODE_DICTIONARY,
   type CollagenMetricRow,
   type ReasonCode,
@@ -129,10 +137,10 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
         <div className="flex items-center justify-between px-5 py-3.5 bg-slate-50 border-b border-slate-200">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
-              专家可视化改判与原因码留痕 · {slide.slide_uid} / {entityId}
+              专家复核改判 · {slide.slide_uid} · {formatEntityZh(entityId)}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              AI_RAW 原始快照不可篡改 · 保存后实时计算 SHA-256 哈希链追加至 poc_audit_trail.csv
+              原始 AI 预判将永久保留只读快照，保存改判后自动写入防篡改审计记录
             </p>
           </div>
           <button
@@ -164,9 +172,9 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
-                  <span>血栓标志 (thrombus_flag)</span>
-                  <span className="font-mono">
-                    AI 原值: {stentEntity.ai_raw_snapshot.thrombus_flag ? 'TRUE' : 'FALSE'}
+                  <span>血栓判定</span>
+                  <span>
+                    AI 预判：{stentEntity.ai_raw_snapshot.thrombus_flag ? '阳性' : '阴性'}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -175,7 +183,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                       key={String(val)}
                       type="button"
                       onClick={() => setThrombusFlag(val)}
-                      className={`flex-1 py-1.5 text-xs font-mono font-medium rounded border transition-colors ${
+                      className={`flex-1 py-1.5 text-xs font-medium rounded border transition-colors ${
                         thrombusFlag === val
                           ? val
                             ? 'bg-rose-600 text-white border-rose-600'
@@ -183,7 +191,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {val ? 'TRUE (血栓阳性)' : 'FALSE (排除血栓)'}
+                      {val ? '血栓阳性' : '排除血栓'}
                     </button>
                   ))}
                 </div>
@@ -191,9 +199,9 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
 
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
-                  <span>裸丝/未覆盖 (uncovered_flag)</span>
-                  <span className="font-mono">
-                    AI 原值: {stentEntity.ai_raw_snapshot.uncovered_flag ? 'TRUE' : 'FALSE'}
+                  <span>裸丝未覆盖判定</span>
+                  <span>
+                    AI 预判：{stentEntity.ai_raw_snapshot.uncovered_flag ? '未覆盖' : '已覆盖'}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -202,7 +210,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                       key={String(val)}
                       type="button"
                       onClick={() => setUncoveredFlag(val)}
-                      className={`flex-1 py-1.5 text-xs font-mono font-medium rounded border transition-colors ${
+                      className={`flex-1 py-1.5 text-xs font-medium rounded border transition-colors ${
                         uncoveredFlag === val
                           ? val
                             ? 'bg-rose-600 text-white border-rose-600'
@@ -210,7 +218,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {val ? 'TRUE (未覆盖)' : 'FALSE (已覆盖)'}
+                      {val ? '未覆盖（裸丝）' : '内膜已覆盖'}
                     </button>
                   ))}
                 </div>
@@ -219,7 +227,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
                   <span>Schwartz 损伤评分 (0–3)</span>
-                  <span className="font-mono">AI 原值: {stentEntity.ai_raw_snapshot.schwartz_injury_score}</span>
+                  <span className="font-mono tabular-nums">AI 预判：{stentEntity.ai_raw_snapshot.schwartz_injury_score} 级</span>
                 </div>
                 <div className="grid grid-cols-4 gap-1.5">
                   {[0, 1, 2, 3].map((score) => (
@@ -242,7 +250,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
                   <span>支架周围炎症评分 (0–3)</span>
-                  <span className="font-mono">AI 原值: {stentEntity.ai_raw_snapshot.inflammation_score}</span>
+                  <span className="font-mono tabular-nums">AI 预判：{stentEntity.ai_raw_snapshot.inflammation_score} 级</span>
                 </div>
                 <div className="grid grid-cols-4 gap-1.5">
                   {[0, 1, 2, 3].map((score) => (
@@ -267,8 +275,8 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
                   <span>引流淋巴结可疑颗粒</span>
-                  <span className="font-mono">
-                    AI 原值: {collagenEntity!.ai_raw_snapshot.lymph_node_particle_flag ? 'TRUE' : 'FALSE'}
+                  <span>
+                    AI 预判：{collagenEntity!.ai_raw_snapshot.lymph_node_particle_flag ? '发现颗粒' : '无颗粒'}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -277,7 +285,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                       key={String(val)}
                       type="button"
                       onClick={() => setLnParticleFlag(val)}
-                      className={`flex-1 py-1.5 text-xs font-mono font-medium rounded border transition-colors ${
+                      className={`flex-1 py-1.5 text-xs font-medium rounded border transition-colors ${
                         lnParticleFlag === val
                           ? val
                             ? 'bg-rose-600 text-white border-rose-600'
@@ -285,7 +293,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {val ? 'TRUE (确认颗粒)' : 'FALSE (排除伪影)'}
+                      {val ? '确认存在颗粒' : '排除（伪影）'}
                     </button>
                   ))}
                 </div>
@@ -293,9 +301,9 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
 
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
-                  <span>局部组织坏死标志</span>
-                  <span className="font-mono">
-                    AI 原值: {collagenEntity!.ai_raw_snapshot.necrosis_flag ? 'TRUE' : 'FALSE'}
+                  <span>局部组织坏死判定</span>
+                  <span>
+                    AI 预判：{collagenEntity!.ai_raw_snapshot.necrosis_flag ? '坏死阳性' : '无坏死'}
                   </span>
                 </div>
                 <div className="flex gap-2">
@@ -304,7 +312,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                       key={String(val)}
                       type="button"
                       onClick={() => setNecrosisFlag(val)}
-                      className={`flex-1 py-1.5 text-xs font-mono font-medium rounded border transition-colors ${
+                      className={`flex-1 py-1.5 text-xs font-medium rounded border transition-colors ${
                         necrosisFlag === val
                           ? val
                             ? 'bg-rose-600 text-white border-rose-600'
@@ -312,7 +320,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {val ? 'TRUE (坏死阳性)' : 'FALSE (无坏死)'}
+                      {val ? '坏死阳性' : '无组织坏死'}
                     </button>
                   ))}
                 </div>
@@ -321,7 +329,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
                   <span>巨噬细胞评分 (0–4)</span>
-                  <span className="font-mono">AI 原值: {collagenEntity!.ai_raw_snapshot.macrophage_score}</span>
+                  <span className="font-mono tabular-nums">AI 预判：{collagenEntity!.ai_raw_snapshot.macrophage_score} 级</span>
                 </div>
                 <div className="grid grid-cols-5 gap-1">
                   {[0, 1, 2, 3, 4].map((s) => (
@@ -344,7 +352,7 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               <div className="p-3 border border-slate-200 rounded bg-white">
                 <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
                   <span>多核巨细胞评分 (0–4)</span>
-                  <span className="font-mono">AI 原值: {collagenEntity!.ai_raw_snapshot.giant_cell_score}</span>
+                  <span className="font-mono tabular-nums">AI 预判：{collagenEntity!.ai_raw_snapshot.giant_cell_score} 级</span>
                 </div>
                 <div className="grid grid-cols-5 gap-1">
                   {[0, 1, 2, 3, 4].map((s) => (
@@ -376,10 +384,10 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
               onChange={(e) => setReasonCode(e.target.value as ReasonCode | '')}
               className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
-              <option value="">-- 请选择结构化改判原因码 --</option>
+              <option value="">-- 请选择改判原因 --</option>
               {REASON_CODE_DICTIONARY.map((item) => (
                 <option key={item.code} value={item.code}>
-                  {item.labelZh} ({item.code})
+                  {item.labelZh}
                 </option>
               ))}
             </select>
@@ -392,13 +400,14 @@ export const AdjudicationModal: React.FC<AdjudicationModalProps> = ({
                   key={quick}
                   type="button"
                   onClick={() => setReasonCode(quick)}
-                  className={`px-2 py-0.5 text-[11px] font-mono rounded border transition-colors ${
+                  title={`规范原因编码：${quick}`}
+                  className={`px-2.5 py-1 text-[11px] rounded border transition-colors ${
                     reasonCode === quick
                       ? 'bg-blue-50 border-blue-600 text-blue-800 font-semibold'
                       : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
                   }`}
                 >
-                  {quick}
+                  {formatReasonShortZh(quick)}
                 </button>
               ))}
             </div>

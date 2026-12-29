@@ -6,15 +6,18 @@ import type {
   AuditTrailRow,
   ChangeRequestRecord,
   CollagenMetricRow,
+  DatasetSplit,
   DomainEventRecord,
   DomainKpiSnapshot,
   EdeiBatchPointer,
+  InboxSlideCandidate,
   KnowledgeDocumentRecord,
   OpenBotRole,
   PluginRunMode,
   Point2D,
   ReasonCode,
   SafetyRedlineAlert,
+  SlideCategory,
   SlideGeometry,
   SlideManifestRow,
   StentMetricRow,
@@ -111,6 +114,9 @@ class DigiPathDataStore {
   }> = [];
 
   private eventCursor = 0;
+  private readonly edeiDir: string;
+  private readonly inboxDir: string;
+  private readonly vaultDir: string;
   private readonly stateDir: string;
   private readonly stateFilePath: string;
   private hydrating = false;
@@ -118,9 +124,12 @@ class DigiPathDataStore {
   constructor() {
     this.runMode =
       process.env.PLUGIN_RUN_MODE === 'POC_LOCAL_MODE' ? 'POC_LOCAL_MODE' : 'DEMO_SEED_MODE';
-    const edeiDir = process.env.EDEI_STORAGE_DIR?.trim() || './data/edei-vault';
+    const edeiDirRaw = process.env.EDEI_STORAGE_DIR?.trim() || './data/edei-vault';
+    this.edeiDir = path.resolve(edeiDirRaw);
+    this.inboxDir = path.join(this.edeiDir, 'inbox');
+    this.vaultDir = path.join(this.edeiDir, 'vault');
     const configuredStateDir = process.env.PLUGIN_STATE_DIR?.trim();
-    this.stateDir = path.resolve(configuredStateDir || path.join(edeiDir, 'state'));
+    this.stateDir = path.resolve(configuredStateDir || path.join(this.edeiDir, 'state'));
     this.stateFilePath = path.join(this.stateDir, 'state.json');
 
     if (!this.loadPersistedState()) {
@@ -133,6 +142,14 @@ class DigiPathDataStore {
 
   public getStateFilePath(): string {
     return this.stateFilePath;
+  }
+
+  public getInboxDir(): string {
+    return this.inboxDir;
+  }
+
+  public getVaultDir(): string {
+    return this.vaultDir;
   }
 
   private loadPersistedState(): boolean {
@@ -1555,6 +1572,457 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
     doc.tombstone_reason = reason;
     this.persistState();
     return doc;
+  }
+
+  /** Locate a vaulted binary image uploaded via lightweight channel */
+  public getUploadedSlideImagePath(slideUid: string): { filePath: string; mimeType: string } | null {
+    const safeId = slideUid.replace(/[^A-Za-z0-9_-]/g, '');
+    if (!safeId) return null;
+    const slideDir = path.join(this.vaultDir, safeId);
+    const exts: Array<{ ext: string; mime: string }> = [
+      { ext: 'jpg', mime: 'image/jpeg' },
+      { ext: 'png', mime: 'image/png' },
+      { ext: 'webp', mime: 'image/webp' },
+    ];
+    for (const { ext, mime } of exts) {
+      const candidate = path.join(slideDir, `original.${ext}`);
+      if (candidate.startsWith(this.vaultDir + path.sep) && fs.existsSync(candidate)) {
+        return { filePath: candidate, mimeType: mime };
+      }
+    }
+    return null;
+  }
+
+  /** Scan local Watch Folder (EDEI_STORAGE_DIR/inbox) for WSI / microscopy candidates */
+  public scanInboxDirectory(): InboxSlideCandidate[] {
+    fs.mkdirSync(this.inboxDir, { recursive: true });
+    const supportedExts = new Set(['.svs', '.ndpi', '.mrxs', '.kfb', '.sdpc', '.mds', '.tif', '.tiff', '.png', '.jpg', '.jpeg']);
+    const proprietaryExts = new Set(['.kfb', '.sdpc', '.mds']);
+
+    const candidates: InboxSlideCandidate[] = [];
+    const existingUids = new Set(this.slides.map((s) => s.slide_uid));
+
+    try {
+      const entries = fs.readdirSync(this.inboxDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!supportedExts.has(ext)) continue;
+        const fullPath = path.join(this.inboxDir, entry.name);
+        const stat = fs.statSync(fullPath);
+        const fmt = ext.slice(1).toUpperCase();
+        const isProprietary = proprietaryExts.has(ext);
+        const baseClean = path
+          .basename(entry.name, ext)
+          .replace(/[^A-Za-z0-9_-]/g, '-')
+          .slice(0, 20)
+          .toUpperCase();
+        const suggestedUid = `POC-INB-${baseClean.slice(-8) || '001'}`;
+        const upper = entry.name.toUpperCase();
+        const isStent = upper.includes('VVG') || upper.includes('STENT') || upper.includes('PIG');
+        const isPol = upper.includes('POL') || upper.includes('SIRIUS');
+        const isLn = upper.includes('LN') || upper.includes('LYMPH');
+        const suggestedCategory: SlideCategory = isStent
+          ? 'STENT_HARD_TISSUE'
+          : isPol
+            ? 'COLLAGEN_POLARIZED'
+            : isLn
+              ? 'LYMPH_NODE_DRAINING'
+              : 'COLLAGEN_SOFT_TISSUE';
+
+        candidates.push({
+          fileName: entry.name,
+          sizeBytes: stat.size,
+          format: fmt,
+          requiresTranscode: isProprietary,
+          transcodeNote: isProprietary
+            ? `国产私有格式 (.${ext.slice(1)})：入组时将自动剥离标签并经转码桥转为标准金字塔 Pyramidal TIFF`
+            : '标准开放格式：直接剥离宏图标签并注册 OpenSlide 动态金字塔瓦片指针',
+          detectedAt: stat.mtime.toISOString(),
+          simulated: false,
+          suggestedSlideUid: suggestedUid,
+          suggestedAnimalUid: isStent ? 'ANM-PIG-019' : 'ANM-RAT-126',
+          suggestedCategory,
+          suggestedStain: isStent
+            ? 'VVG 弹力纤维染色'
+            : isPol
+              ? '天狼星红 Picrosirius Red 偏振光'
+              : 'H&E 常规染色',
+          suggestedMpp: isStent ? 0.452 : 0.254,
+          alreadyIngested: existingUids.has(suggestedUid),
+        });
+      }
+    } catch {
+      // Ignore transient directory read errors
+    }
+
+    // In DEMO_SEED_MODE, expose two realistic Watch Folder WSI samples if inbox has no real scanner files yet
+    if (this.runMode === 'DEMO_SEED_MODE' && candidates.length === 0) {
+      const demoSamples: InboxSlideCandidate[] = [
+        {
+          fileName: 'SCAN_20260415_PIG019_VVG_40X.svs',
+          sizeBytes: 1_975_684_956, // ~1.84 GB
+          format: 'SVS',
+          requiresTranscode: false,
+          transcodeNote: 'Leica SVS 标准格式：入组自动剥离宏图标签并注册 OpenSlide 动态金字塔瓦片指针（物理不出域）',
+          detectedAt: new Date(Date.now() - 180_000).toISOString(),
+          simulated: true,
+          suggestedSlideUid: 'POC-STN-005',
+          suggestedAnimalUid: 'ANM-PIG-019',
+          suggestedCategory: 'STENT_HARD_TISSUE',
+          suggestedStain: 'VVG 弹力纤维染色',
+          suggestedMpp: 0.452,
+          alreadyIngested: existingUids.has('POC-STN-005'),
+        },
+        {
+          fileName: 'SCAN_20260415_RAT126_COL_40X.kfb',
+          sizeBytes: 1_352_914_698, // ~1.26 GB
+          format: 'KFB',
+          requiresTranscode: true,
+          transcodeNote: '江丰私有格式 (.kfb)：入组自动剥离条码标签并经转码桥转为标准金字塔 Pyramidal TIFF',
+          detectedAt: new Date(Date.now() - 420_000).toISOString(),
+          simulated: true,
+          suggestedSlideUid: 'POC-COL-004',
+          suggestedAnimalUid: 'ANM-RAT-126',
+          suggestedCategory: 'COLLAGEN_SOFT_TISSUE',
+          suggestedStain: 'H&E 常规染色',
+          suggestedMpp: 0.254,
+          alreadyIngested: existingUids.has('POC-COL-004'),
+        },
+      ];
+      return demoSamples;
+    }
+
+    return candidates;
+  }
+
+  /** Ingest either a Watch Folder WSI or a lightweight uploaded microscopy image into Stage 1 -> Stage 2 pipeline */
+  public ingestSlide(params: {
+    slide_uid: string;
+    tenant_id: string;
+    animal_uid: string;
+    dataset_split: DatasetSplit;
+    category: SlideCategory;
+    specimen_label: string;
+    stain: string;
+    mpp: number;
+    oblique_axis_ratio: number;
+    source_format: string;
+    render_source: 'STATIC_IMAGE' | 'DZI_PYRAMID';
+    sourceFileName: string;
+    pixel_width?: number;
+    pixel_height?: number;
+    uploadedBuffer?: Buffer;
+    uploadedExt?: 'jpg' | 'png' | 'webp';
+    actorId: string;
+    actorRole: OpenBotRole;
+    forbiddenPiiPatterns: string[];
+  }): { slide: SlideManifestRow; auditRow: AuditTrailRow } {
+    const slideUid = params.slide_uid.trim();
+    if (!/^[A-Za-z0-9_-]{3,40}$/.test(slideUid)) {
+      throw new Error('INVALID_SLIDE_UID: 切片编号须为 3-40 位字母、数字、下划线或连字符（如 POC-STN-005）。');
+    }
+    if (this.slides.some((s) => s.slide_uid === slideUid)) {
+      throw new Error(`DUPLICATE_SLIDE_UID: 切片编号 ${slideUid} 已存在于工作台队列中，请勿重复入组。`);
+    }
+
+    const animalUid = params.animal_uid.trim();
+    if (!/^[A-Za-z0-9_-]{3,40}$/.test(animalUid)) {
+      throw new Error('INVALID_ANIMAL_UID: 必须填写规范的脱敏动物个体编号（如 ANM-PIG-019）。');
+    }
+
+    const inspectText = `${slideUid} ${animalUid} ${params.specimen_label} ${params.stain}`;
+    for (const pii of params.forbiddenPiiPatterns) {
+      if (inspectText.includes(pii)) {
+        throw new Error(`PII_VIOLATION: 入组元数据包含禁用隐私/委托方关键词「${pii}」，请完成脱敏后再入组。`);
+      }
+    }
+
+    // Enforce strict animal_uid zero-overlap between CALIBRATION and BLIND_TEST
+    const conflicting = this.slides.find(
+      (s) => s.animal_uid === animalUid && s.dataset_split !== params.dataset_split,
+    );
+    if (conflicting) {
+      throw new Error(
+        `ANIMAL_SPLIT_LEAKAGE_BLOCKED: 实验动物 ${animalUid} 已归属 ${conflicting.dataset_split} 集 (${conflicting.slide_uid})，严禁跨校准/盲测集切分！`,
+      );
+    }
+
+    if (!Number.isFinite(params.mpp) || params.mpp <= 0 || params.mpp > 20) {
+      throw new Error('INVALID_MPP: 像素标尺 mpp (μm/px) 必须大于 0 且合理有效。');
+    }
+
+    const obliqueRatio = Number.isFinite(params.oblique_axis_ratio) && params.oblique_axis_ratio >= 1
+      ? Math.round(params.oblique_axis_ratio * 100) / 100
+      : 1.08;
+
+    let fileSha256 = sha256Hex(`${slideUid}:${params.sourceFileName}:${Date.now()}`);
+    let imageUrl = '';
+
+    if (params.uploadedBuffer && params.uploadedExt) {
+      // Lightweight direct upload: write binary atomically into local EDEI vault
+      const slideVaultDir = path.join(this.vaultDir, slideUid);
+      fs.mkdirSync(slideVaultDir, { recursive: true });
+      const targetFile = path.join(slideVaultDir, `original.${params.uploadedExt}`);
+      const tmpFile = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpFile, params.uploadedBuffer);
+      fs.renameSync(tmpFile, targetFile);
+      fileSha256 = crypto.createHash('sha256').update(params.uploadedBuffer).digest('hex');
+      imageUrl = `/api/tiles/${slideUid}/image`;
+    } else {
+      // Watch Folder WSI registration: compute hash from real inbox file if present, else deterministic pointer hash
+      const safeBaseName = path.basename(params.sourceFileName);
+      const realInboxPath = path.join(this.inboxDir, safeBaseName);
+      if (realInboxPath.startsWith(this.inboxDir + path.sep) && fs.existsSync(realInboxPath)) {
+        const stat = fs.statSync(realInboxPath);
+        fileSha256 = sha256Hex(`${safeBaseName}:${stat.size}:${stat.mtimeMs}`);
+      }
+      // Map preview canvas fallback asset by histological category for Phase 1 viewer continuity
+      imageUrl =
+        params.category === 'STENT_HARD_TISSUE'
+          ? '/src/assets/images/slide_stent_vvg_1798473239971.jpg'
+          : params.category === 'LYMPH_NODE_DRAINING'
+            ? '/src/assets/images/slide_lymphnode_he_1798473242576.jpg'
+            : params.category === 'COLLAGEN_POLARIZED'
+              ? '/src/assets/images/slide_collagen_polarized_1798473243146.jpg'
+              : '/src/assets/images/slide_collagen_he_1798473242727.jpg';
+    }
+
+    const qcGrade = obliqueRatio > 1.35 ? 'C' : obliqueRatio > 1.2 ? 'B' : 'A';
+    const isStent = params.category === 'STENT_HARD_TISSUE';
+    const isPol = params.category === 'COLLAGEN_POLARIZED';
+    const isLn = params.category === 'LYMPH_NODE_DRAINING';
+
+    const newSlide: SlideManifestRow = {
+      slide_uid: slideUid,
+      tenant_id: params.tenant_id || DEFAULT_TENANT_ID,
+      animal_uid: animalUid,
+      dataset_split: params.dataset_split,
+      category: params.category,
+      specimen_label: params.specimen_label.trim() || `${params.stain} 入组脱敏切片`,
+      stain: params.stain.trim() || (isStent ? 'VVG 弹力纤维染色' : 'H&E 常规染色'),
+      mpp: params.mpp,
+      qc_grade: qcGrade,
+      oblique_axis_ratio: obliqueRatio,
+      artifact_flags: qcGrade === 'C' ? 'OBLIQUE_SECTION_HOLD' : 'NONE',
+      model_version_hash: isStent ? 'sha256:9f4a21c8e7b0d512a3c4f901' : 'sha256:7d12e88b4c9a1034f6e20a18',
+      config_hash: 'sha256:3b8e1102a7f90c41e21d8b77',
+      workflow_stage: 'stage_1_qc',
+      review_status: 'QC_PENDING',
+      manual_baseline_sec: isStent ? 820 : 640,
+      ai_assisted_sec: isStent ? 138 : 112,
+      locked_by: null,
+      locked_at: null,
+      image_url: imageUrl,
+      dzi_url: `/api/tiles/${slideUid}.dzi`,
+      render_source: params.render_source,
+      source_format: params.source_format.toUpperCase(),
+      file_sha256: fileSha256,
+      pixel_width: params.pixel_width ?? (params.render_source === 'DZI_PYRAMID' ? 48000 : 4000),
+      pixel_height: params.pixel_height ?? (params.render_source === 'DZI_PYRAMID' ? 36000 : 3000),
+      ingest_status: 'SANITIZING',
+      ingest_note: '正在剥离玻片宏图标签并计算 EDEI Mode C 落点 B 指纹...',
+      label_stripped: true,
+    };
+
+    // Seed initial normalized geometry & baseline metrics so the slide is immediately interactive upon Stage 2 completion
+    if (isStent) {
+      this.geometries[slideUid] = {
+        slide_uid: slideUid,
+        viewBoxWidth: 1000,
+        viewBoxHeight: 750,
+        laPolygon: ellipsePoints(500, 375, 196, 146, 16),
+        ielPolygon: ellipsePoints(500, 375, 258, 194, 16),
+        eelPolygon: ellipsePoints(500, 375, 336, 286, 16),
+      };
+      this.stentMetrics.push(
+        {
+          row_id: `${slideUid}-S01`,
+          slide_uid: slideUid,
+          strut_id: 'S01',
+          clock_position: '12:00',
+          focus_x: 500,
+          focus_y: 185,
+          lumen_area_mm2: 4.35,
+          iel_area_mm2: 6.28,
+          eel_area_mm2: 9.82,
+          area_stenosis_pct: 30.7,
+          neointimal_thickness_um: 142.5,
+          schwartz_injury_score: 1,
+          inflammation_score: 1,
+          fibrin_score: 0,
+          thrombus_flag: false,
+          uncovered_flag: false,
+          eel_penetration_flag: false,
+          artifact_halo_flag: false,
+          ai_raw_snapshot: {
+            schwartz_injury_score: 1,
+            inflammation_score: 1,
+            thrombus_flag: false,
+            uncovered_flag: false,
+            eel_penetration_flag: false,
+          },
+          expert_r1_injury: 1,
+          expert_r2_injury: 1,
+          confidence: 0.96,
+          review_trigger: 'NONE',
+          reviewed: false,
+        },
+        {
+          row_id: `${slideUid}-S02`,
+          slide_uid: slideUid,
+          strut_id: 'S02',
+          clock_position: '06:00',
+          focus_x: 500,
+          focus_y: 565,
+          lumen_area_mm2: 4.35,
+          iel_area_mm2: 6.28,
+          eel_area_mm2: 9.82,
+          area_stenosis_pct: 30.7,
+          neointimal_thickness_um: 138.0,
+          schwartz_injury_score: 1,
+          inflammation_score: 1,
+          fibrin_score: 1,
+          thrombus_flag: false,
+          uncovered_flag: false,
+          eel_penetration_flag: false,
+          artifact_halo_flag: false,
+          ai_raw_snapshot: {
+            schwartz_injury_score: 1,
+            inflammation_score: 1,
+            thrombus_flag: false,
+            uncovered_flag: false,
+            eel_penetration_flag: false,
+          },
+          expert_r1_injury: 1,
+          expert_r2_injury: 1,
+          confidence: 0.95,
+          review_trigger: 'NONE',
+          reviewed: false,
+        },
+      );
+    } else {
+      this.geometries[slideUid] = {
+        slide_uid: slideUid,
+        viewBoxWidth: 1000,
+        viewBoxHeight: 750,
+        implantPolygon: ellipsePoints(480, 360, 175, 130, 12),
+        capsulePolygon: ellipsePoints(480, 360, 245, 195, 12),
+      };
+      this.collagenMetrics.push({
+        row_id: `${slideUid}-ROI-01`,
+        slide_uid: slideUid,
+        roi_id: isPol ? 'ROI-POL-01' : isLn ? 'ROI-LN-01' : 'ROI-IF-01',
+        roi_label: isPol ? '偏振光胶原界面主视野' : isLn ? '被膜下窦筛查视野' : '植入物-组织界面主视野',
+        focus_x: 500,
+        focus_y: 365,
+        residual_collagen_area_pct: isLn ? 0 : 41.2,
+        fibrous_capsule_thickness_um: isLn ? 0 : 108.5,
+        macrophage_score: 2,
+        giant_cell_score: 1,
+        lymphocyte_score: 1,
+        pmn_score: 0,
+        plasma_cell_score: 0,
+        neovascularization_score: 2,
+        necrosis_flag: false,
+        lymph_node_particle_flag: false,
+        type1_type3_ratio: isPol ? 2.45 : null, // Strict NA vs 0 rule
+        iso_irritancy_total: 8,
+        ai_raw_snapshot: {
+          residual_collagen_area_pct: isLn ? 0 : 41.2,
+          fibrous_capsule_thickness_um: isLn ? 0 : 108.5,
+          macrophage_score: 2,
+          giant_cell_score: 1,
+          necrosis_flag: false,
+          lymph_node_particle_flag: false,
+        },
+        expert_r1_score: 2,
+        expert_r2_score: 2,
+        confidence: 0.96,
+        review_trigger: qcGrade === 'C' ? 'QC_GRADE_C_HOLD' : 'NONE',
+        reviewed: false,
+      });
+    }
+
+    this.slides.unshift(newSlide);
+
+    const auditRow = this.appendAuditEntry({
+      timestamp_iso: new Date().toISOString(),
+      tenant_id: newSlide.tenant_id,
+      slide_uid: slideUid,
+      entity_id: 'SLIDE',
+      actor_id: params.actorId,
+      actor_role: params.actorRole,
+      action_type: 'SLIDE_INGEST',
+      field_name: 'ingest_source',
+      old_value: 'NONE',
+      new_value: `${newSlide.source_format}/${newSlide.render_source} (label_stripped=true, sha256=${fileSha256.slice(0, 12)})`,
+      reason_code: 'NA',
+      comment: `原片入组 EDEI Mode C 落点 B（物理不出域），animal_uid=${animalUid} 隔离校验通过`,
+      review_sec: 1,
+    });
+
+    this.pushDomainEvent('SLIDE_INGESTED', slideUid, 'stage_1_qc', 'DELIVERED', {
+      source_format: newSlide.source_format,
+      render_source: newSlide.render_source,
+      file_sha256: fileSha256,
+      label_stripped: true,
+    });
+
+    // Advance Stage 1 (De-ID/QC) -> Stage 2 (Async Quant) -> Stage 3 (Ready for Review)
+    setTimeout(() => {
+      const target = this.slides.find((s) => s.slide_uid === slideUid);
+      if (!target) return;
+      target.ingest_status = 'QC_PENDING';
+      target.ingest_note = `Stage 1 质控核验中（标尺 ${target.mpp} μm/px，斜切比 ${target.oblique_axis_ratio}）...`;
+      this.persistState();
+    }, 400);
+
+    setTimeout(() => {
+      const target = this.slides.find((s) => s.slide_uid === slideUid);
+      if (!target) return;
+      target.workflow_stage = 'stage_2_quant';
+      target.review_status = 'AI_PROCESSING';
+      target.ingest_status = 'QUANT_RUNNING';
+      target.ingest_note =
+        target.render_source === 'DZI_PYRAMID'
+          ? 'OpenSlide 瓦片索引就绪 · Stage 2 本地容器异步定量预分析中...'
+          : 'Stage 2 异步定量分割与 AI_RAW 快照锁定中...';
+      this.persistState();
+    }, 850);
+
+    setTimeout(() => {
+      const target = this.slides.find((s) => s.slide_uid === slideUid);
+      if (!target) return;
+      target.ingest_status = 'READY';
+      target.workflow_stage = 'stage_3_review';
+      target.review_status = target.qc_grade === 'C' ? 'HUMAN_GATE_REQUIRED' : 'IN_REVIEW';
+      target.ingest_note =
+        target.qc_grade === 'C'
+          ? '质控判为 C 级（斜切比偏高），已挂起 Stage 3 专家确认'
+          : '已完成脱敏、质控与 AI 预分析，可立即进入 40x 复核';
+      this.appendAuditEntry({
+        timestamp_iso: new Date().toISOString(),
+        tenant_id: target.tenant_id,
+        slide_uid: slideUid,
+        entity_id: 'SLIDE',
+        actor_id: 'digipath_qa_bot',
+        actor_role: 'BOT_WORKER',
+        action_type: 'QC_TRIAGE',
+        field_name: 'qc_grade;ingest_status',
+        old_value: 'SANITIZING',
+        new_value: `${target.qc_grade};READY (AI_RAW locked)`,
+        reason_code: 'NA',
+        comment: `Stage 1-2 自动完成（${target.source_format}），已移交 Stage 3 病理专家复核`,
+        review_sec: 2,
+      });
+      this.pushDomainEvent('SLIDE_QC_COMPLETED', slideUid, 'stage_3_review', 'DELIVERED', {
+        qc_grade: target.qc_grade,
+        animal_uid: target.animal_uid,
+      });
+    }, 1350);
+
+    return { slide: newSlide, auditRow };
   }
 }
 

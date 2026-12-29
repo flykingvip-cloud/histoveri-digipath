@@ -95,6 +95,9 @@ export interface SafetyRedlineAlert {
   focus_zoom: number;
 }
 
+export type SlideRenderSource = 'STATIC_IMAGE' | 'DZI_PYRAMID';
+export type SlideIngestStatus = 'SANITIZING' | 'QC_PENDING' | 'QUANT_RUNNING' | 'READY' | 'FAILED';
+
 /** Table 1: poc_slide_manifest.csv */
 export interface SlideManifestRow {
   slide_uid: string;
@@ -118,6 +121,30 @@ export interface SlideManifestRow {
   locked_at: string | null;
   image_url: string;
   dzi_url: string;
+  render_source?: SlideRenderSource;
+  source_format?: string;
+  file_sha256?: string;
+  pixel_width?: number;
+  pixel_height?: number;
+  ingest_status?: SlideIngestStatus;
+  ingest_note?: string;
+  label_stripped?: boolean;
+}
+
+export interface InboxSlideCandidate {
+  fileName: string;
+  sizeBytes: number;
+  format: string;
+  requiresTranscode: boolean;
+  transcodeNote: string;
+  detectedAt: string;
+  simulated: boolean;
+  suggestedSlideUid: string;
+  suggestedAnimalUid: string;
+  suggestedCategory: SlideCategory;
+  suggestedStain: string;
+  suggestedMpp: number;
+  alreadyIngested: boolean;
 }
 
 /** Table 2: poc_collagen_metrics.csv */
@@ -199,6 +226,7 @@ export interface AuditTrailRow {
   actor_id: string;
   actor_role: OpenBotRole;
   action_type:
+    | 'SLIDE_INGEST'
     | 'QC_TRIAGE'
     | 'AI_SNAPSHOT_LOCK'
     | 'CONFIRM'

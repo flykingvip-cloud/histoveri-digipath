@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Lock,
+  Plus,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -15,27 +16,35 @@ import {
   bootstrapDemoSession,
   callMcpTool,
   fetchWorkbenchState,
+  issueTileTicket,
   resetDemoSeedData,
   runSelfTestGates,
   saveContourRecalc,
   setSessionCredentials,
   type WorkbenchStatePayload,
 } from './client/api';
+import {
+  formatActorZh,
+  formatContourZh,
+  formatEntityZh,
+  formatReasonShortZh,
+} from './client/clinical-labels';
 import { AcceptanceDashboardView } from './components/AcceptanceDashboardView';
 import { AdjudicationModal } from './components/AdjudicationModal';
 import { AuditTrailDrawer } from './components/AuditTrailDrawer';
 import { OpenBotGovernanceView } from './components/OpenBotGovernanceView';
+import { SlideIngestDrawer } from './components/SlideIngestDrawer';
 import { SlideViewerCanvas, type FocusRequest } from './components/SlideViewerCanvas';
 import type { GateCheckResult, OpenBotAssertion, Point2D, ReasonCode, WorkflowStageId } from './shared/types';
 
 type ActiveWorkspaceTab = 'workbench' | 'dashboard' | 'governance';
 
 const WORKFLOW_STAGE_LABELS: Array<{ id: WorkflowStageId; short: string }> = [
-  { id: 'stage_1_qc', short: 'S1 质控入组' },
-  { id: 'stage_2_quant', short: 'S2 AI 预分析' },
-  { id: 'stage_3_review', short: 'S3 专家门禁' },
-  { id: 'stage_4_report', short: 'S4 受控汇报' },
-  { id: 'stage_5_feedback', short: 'S5 标准迭代' },
+  { id: 'stage_1_qc', short: '质控入组' },
+  { id: 'stage_2_quant', short: 'AI 预分析' },
+  { id: 'stage_3_review', short: '专家复核' },
+  { id: 'stage_4_report', short: '受控报告' },
+  { id: 'stage_5_feedback', short: '标准迭代' },
 ];
 
 export default function App() {
@@ -55,6 +64,8 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [metricsExpanded, setMetricsExpanded] = useState(true);
   const [adjudicationOpen, setAdjudicationOpen] = useState(false);
+  const [ingestDrawerOpen, setIngestDrawerOpen] = useState(false);
+  const [tileImageUrls, setTileImageUrls] = useState<Record<string, string>>({});
 
   // Per-slide live review timer (seconds)
   const [reviewTimerSec, setReviewTimerSec] = useState(42);
@@ -257,6 +268,55 @@ export default function App() {
     [state, selectedSlideUid],
   );
 
+  // Poll workbench state briefly while any newly ingested slide is still moving through SANITIZING -> QC_PENDING -> QUANT_RUNNING
+  const hasActiveIngest = useMemo(
+    () =>
+      Boolean(
+        state?.slides.some(
+          (s) => s.ingest_status && s.ingest_status !== 'READY' && s.ingest_status !== 'FAILED',
+        ),
+      ),
+    [state?.slides],
+  );
+
+  useEffect(() => {
+    if (!hasActiveIngest) return;
+    const timer = window.setInterval(() => {
+      refreshState().catch(() => {});
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [hasActiveIngest, refreshState]);
+
+  // Exchange short-lived HMAC tile_token automatically when viewing a vaulted lightweight upload (/api/tiles/:slideId/image)
+  useEffect(() => {
+    if (!currentSlide || !currentSlide.image_url.startsWith('/api/tiles/')) return;
+    if (tileImageUrls[currentSlide.slide_uid]) return;
+    let cancelled = false;
+    issueTileTicket(currentSlide.slide_uid)
+      .then((ticket) => {
+        if (!cancelled) {
+          setTileImageUrls((prev) => ({ ...prev, [currentSlide.slide_uid]: ticket.imageUrl }));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setStatusNotice({ tone: 'err', text: `原片瓦片票据签发失败：${(err as Error).message}` });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSlide, tileImageUrls]);
+
+  const effectiveCurrentSlide = useMemo(() => {
+    if (!currentSlide) return null;
+    const tokenized = tileImageUrls[currentSlide.slide_uid];
+    if (tokenized && currentSlide.image_url.startsWith('/api/tiles/')) {
+      return { ...currentSlide, image_url: tokenized };
+    }
+    return currentSlide;
+  }, [currentSlide, tileImageUrls]);
+
   const currentGeometry = currentSlide ? state?.geometries[currentSlide.slide_uid] ?? null : null;
 
   const slideStentMetrics = useMemo(
@@ -283,12 +343,31 @@ export default function App() {
     setSelectedSlideUid(slideUid);
     setReviewTimerSec(18);
     setFocusRequest(null);
+    const firstStent = state?.stentMetrics.find((m) => m.slide_uid === slideUid);
     if (slideUid === 'POC-STN-004') {
       setSelectedEntityId('S07');
+    } else if (firstStent) {
+      setSelectedEntityId(firstStent.strut_id);
     } else {
       const firstCol = state?.collagenMetrics.find((c) => c.slide_uid === slideUid);
       if (firstCol) setSelectedEntityId(firstCol.roi_id);
     }
+  };
+
+  const handleSlideIngested = async (newSlideUid: string, noticeText: string) => {
+    const nextState = await fetchWorkbenchState();
+    setState(nextState);
+    setSelectedSlideUid(newSlideUid);
+    setFocusRequest(null);
+    setReviewTimerSec(0);
+    const firstStent = nextState.stentMetrics.find((m) => m.slide_uid === newSlideUid);
+    const firstCol = nextState.collagenMetrics.find((c) => c.slide_uid === newSlideUid);
+    if (firstStent) {
+      setSelectedEntityId(firstStent.strut_id);
+    } else if (firstCol) {
+      setSelectedEntityId(firstCol.roi_id);
+    }
+    setStatusNotice({ tone: 'ok', text: noticeText });
   };
 
   const handleJumpToRedline = (slideUid: string, entityId: string, x: number, y: number, zoom: number) => {
@@ -326,7 +405,7 @@ export default function App() {
         comment: `专家一键确认 ${entityId} 定量指标与 AI 快照一致`,
       });
       await refreshState();
-      setStatusNotice({ tone: 'ok', text: `已确认 ${currentSlide.slide_uid} / ${entityId} 并写入 SHA-256 审计链。` });
+      setStatusNotice({ tone: 'ok', text: `已确认 ${currentSlide.slide_uid} · ${formatEntityZh(entityId)}，并写入防篡改审计记录。` });
     } catch (err) {
       setStatusNotice({ tone: 'err', text: (err as Error).message });
     }
@@ -352,7 +431,7 @@ export default function App() {
     await refreshState();
     setStatusNotice({
       tone: 'ok',
-      text: `改判已生效（原因码 ${payload.reason_code}），底栏审计链已实时追加防篡改记录并更新验收统计。`,
+      text: `改判已生效（${formatReasonShortZh(payload.reason_code)}），底部审计记录与验收统计已同步更新。`,
     });
   };
 
@@ -369,7 +448,7 @@ export default function App() {
       await refreshState();
       setStatusNotice({
         tone: 'ok',
-        text: `${currentSlide.slide_uid} 已完成终版锁定签核 (LOCK_SIGN)，Stage 4 受控 A4 摘要报告已同步生成至 KnowledgeOS。`,
+        text: `${currentSlide.slide_uid} 已完成终版锁定签核，受控 A4 摘要报告已同步生成至验收看板。`,
       });
     } catch (err) {
       setStatusNotice({ tone: 'err', text: (err as Error).message });
@@ -394,7 +473,7 @@ export default function App() {
       await refreshState();
       setStatusNotice({
         tone: 'ok',
-        text: `轮廓 ${contourKey} 已更新并完成定量指标重算，已记入 R06_BOUNDARY_CONTOUR_DRIFT 审计留痕。`,
+        text: `${formatContourZh(contourKey)} 已更新并完成定量指标重算，已记入审计留痕。`,
       });
     } catch (err) {
       setStatusNotice({ tone: 'err', text: (err as Error).message });
@@ -421,6 +500,7 @@ export default function App() {
   const handleResetDemo = async () => {
     try {
       await resetDemoSeedData();
+      setTileImageUrls({});
       await refreshState();
       setSelectedSlideUid('POC-STN-004');
       setSelectedEntityId('S07');
@@ -459,6 +539,10 @@ export default function App() {
       </div>
     );
   }
+
+  const canIngest =
+    !state.principal.roles.every((r) => r === 'QA_AUDITOR') &&
+    !state.principal.roles.includes('EXTERNAL_SPONSOR');
 
   const unresolvedAlerts = state.redlineAlerts.filter((a) => !a.resolved);
   const currentSlideHasCriticalRedline = unresolvedAlerts.some(
@@ -561,8 +645,11 @@ export default function App() {
             个体 {currentSlide.animal_uid} ({currentSlide.dataset_split === 'BLIND_TEST' ? '盲测隔离集' : '校准集'})
           </span>
           <span className="text-slate-400 hidden xl:inline" aria-hidden="true">·</span>
-          <span className="hidden xl:inline text-slate-600 whitespace-nowrap">
-            模式：{state.runMode === 'DEMO_SEED_MODE' ? 'DEMO_SEED_MODE (售前演示)' : 'POC_LOCAL_MODE (本地离线)'}
+          <span
+            className="hidden xl:inline text-slate-600 whitespace-nowrap"
+            title={`运行模式标识：${state.runMode}`}
+          >
+            {state.runMode === 'DEMO_SEED_MODE' ? '演示环境' : '本地生产环境'}
           </span>
         </div>
 
@@ -702,14 +789,36 @@ export default function App() {
 
               {/* Routine Slide Queue */}
               <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1">
-                  <span>切片入组与待复核清单</span>
-                  <span className="font-mono text-[11px] text-slate-500">{state.slides.length} 张</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 mb-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="truncate">切片入组与待复核清单</span>
+                    <span className="font-mono text-[11px] text-slate-500 shrink-0">{state.slides.length} 张</span>
+                  </div>
+                  {canIngest && (
+                    <button
+                      type="button"
+                      onClick={() => setIngestDrawerOpen(true)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      导入原片
+                    </button>
+                  )}
                 </div>
 
                 {state.slides.map((s) => {
                   const active = s.slide_uid === currentSlide.slide_uid;
                   const slideRedCount = unresolvedAlerts.filter((a) => a.slide_uid === s.slide_uid).length;
+                  const ingestBadge =
+                    s.ingest_status === 'SANITIZING'
+                      ? { label: '脱敏去标签中…', cls: 'text-amber-700' }
+                      : s.ingest_status === 'QC_PENDING'
+                        ? { label: '质控分级中…', cls: 'text-amber-700' }
+                        : s.ingest_status === 'QUANT_RUNNING'
+                          ? { label: 'AI 预分析中…', cls: 'text-blue-700' }
+                          : s.ingest_status === 'FAILED'
+                            ? { label: '入组失败', cls: 'text-rose-700' }
+                            : null;
                   return (
                     <button
                       key={s.slide_uid}
@@ -723,25 +832,36 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-xs font-semibold text-slate-900">{s.slide_uid}</span>
-                        <span
-                          className={`text-[11px] font-medium ${
-                            s.review_status === 'LOCKED_SIGNED'
-                              ? 'text-emerald-700'
+                        {ingestBadge ? (
+                          <span className={`text-[11px] font-medium ${ingestBadge.cls}`}>{ingestBadge.label}</span>
+                        ) : (
+                          <span
+                            className={`text-[11px] font-medium ${
+                              s.review_status === 'LOCKED_SIGNED'
+                                ? 'text-emerald-700'
+                                : slideRedCount > 0
+                                  ? 'text-rose-700'
+                                  : 'text-blue-700'
+                            }`}
+                          >
+                            {s.review_status === 'LOCKED_SIGNED'
+                              ? '已签核锁定'
                               : slideRedCount > 0
-                                ? 'text-rose-700'
-                                : 'text-blue-700'
-                          }`}
-                        >
-                          {s.review_status === 'LOCKED_SIGNED'
-                            ? '已签核锁定'
-                            : slideRedCount > 0
-                              ? `红线门禁 (${slideRedCount})`
-                              : '待复核'}
-                        </span>
+                                ? `红线门禁 (${slideRedCount})`
+                                : '待复核'}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-700 mt-0.5 truncate">{s.specimen_label}</div>
-                      <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500">
-                        QC {s.qc_grade}级 · {s.mpp} μm/px · 斜切 {s.oblique_axis_ratio}
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+                        <span>
+                          QC {s.qc_grade}级 · {s.mpp} μm/px · 斜切 {s.oblique_axis_ratio}
+                        </span>
+                        {s.source_format && (
+                          <span className="text-[10px] text-slate-500 shrink-0">
+                            {s.render_source === 'DZI_PYRAMID' ? `${s.source_format}/DZI` : s.source_format}
+                          </span>
+                        )}
                       </div>
                       {s.qc_grade === 'B' && (
                         <div className="mt-1 text-[11px] text-amber-700">
@@ -757,7 +877,7 @@ export default function App() {
             {/* CENTER STAGE: Interactive Digital Pathology Canvas */}
             <main className="min-h-[460px] md:min-h-0 flex flex-col">
               <SlideViewerCanvas
-                slide={currentSlide}
+                slide={effectiveCurrentSlide ?? currentSlide}
                 geometry={currentGeometry}
                 stentMetrics={slideStentMetrics}
                 collagenMetrics={slideCollagenMetrics}
@@ -872,7 +992,7 @@ export default function App() {
                 <div className="p-3.5 space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="text-xs font-semibold text-slate-900">
-                      当前选中：{selectedStentEntity ? `Strut ${selectedStentEntity.strut_id} (${selectedStentEntity.clock_position})` : selectedCollagenEntity?.roi_id}
+                      当前选中：{selectedStentEntity ? `支架丝 ${selectedStentEntity.strut_id}（${selectedStentEntity.clock_position} 点位）` : selectedCollagenEntity ? formatEntityZh(selectedCollagenEntity.roi_id) : '—'}
                     </h4>
                     {currentSlide.category === 'STENT_HARD_TISSUE' && (
                       <select
@@ -892,16 +1012,16 @@ export default function App() {
                   {selectedStentEntity ? (
                     <div className="space-y-2 text-xs">
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-600">血栓标志 (thrombus_flag)</span>
-                        <div className="flex items-center gap-2 font-mono">
+                        <span className="text-slate-600">血栓判定</span>
+                        <div className="flex items-center gap-2">
                           <span className={selectedStentEntity.thrombus_flag ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-                            {selectedStentEntity.thrombus_flag ? 'TRUE' : 'FALSE'}
+                            {selectedStentEntity.thrombus_flag ? '阳性（待核）' : '阴性（排除）'}
                           </span>
                           <button
                             type="button"
                             disabled={currentSlide.review_status === 'LOCKED_SIGNED'}
                             onClick={() => setAdjudicationOpen(true)}
-                            className="text-blue-700 hover:underline font-sans font-medium disabled:opacity-40"
+                            className="text-blue-700 hover:underline font-medium disabled:opacity-40"
                           >
                             改判
                           </button>
@@ -909,16 +1029,16 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-600">裸丝未覆盖 (uncovered)</span>
-                        <div className="flex items-center gap-2 font-mono">
+                        <span className="text-slate-600">裸丝未覆盖判定</span>
+                        <div className="flex items-center gap-2">
                           <span className={selectedStentEntity.uncovered_flag ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-                            {selectedStentEntity.uncovered_flag ? 'TRUE' : 'FALSE'}
+                            {selectedStentEntity.uncovered_flag ? '未覆盖（裸丝）' : '内膜已覆盖'}
                           </span>
                           <button
                             type="button"
                             disabled={currentSlide.review_status === 'LOCKED_SIGNED'}
                             onClick={() => setAdjudicationOpen(true)}
-                            className="text-blue-700 hover:underline font-sans font-medium disabled:opacity-40"
+                            className="text-blue-700 hover:underline font-medium disabled:opacity-40"
                           >
                             改判
                           </button>
@@ -928,8 +1048,8 @@ export default function App() {
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
                         <span className="text-slate-600">Schwartz 损伤评分</span>
                         <div className="flex items-center gap-2 font-mono tabular-nums">
-                          <span className="text-slate-400 text-[11px]">
-                            AI:{selectedStentEntity.ai_raw_snapshot.schwartz_injury_score}
+                          <span className="font-sans text-slate-400 text-[11px]">
+                            AI 预判 {selectedStentEntity.ai_raw_snapshot.schwartz_injury_score} 级
                           </span>
                           <span className="font-semibold text-slate-900">
                             {selectedStentEntity.schwartz_injury_score} 级
@@ -954,7 +1074,7 @@ export default function App() {
 
                       {selectedStentEntity.strut_id === 'S07' && selectedStentEntity.thrombus_flag && (
                         <div className="p-2.5 bg-amber-50 border border-amber-200 rounded text-[11px] text-amber-900 leading-relaxed">
-                          <strong>副驾提示 (pathologist_copilot)：</strong>
+                          <strong>AI 复核助手提示：</strong>
                           S07 处存在树脂收缩暗晕与红细胞团块，请在高倍镜下鉴别死后凝血块（R03）或脱丝伪影（R02）后执行改判。
                         </div>
                       )}
@@ -963,25 +1083,25 @@ export default function App() {
                     <div className="space-y-2 text-xs">
                       <div className="text-[11px] text-slate-500">{selectedCollagenEntity.roi_label}</div>
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-600">淋巴结可疑颗粒标志</span>
-                        <div className="flex items-center gap-2 font-mono">
+                        <span className="text-slate-600">淋巴结可疑颗粒</span>
+                        <div className="flex items-center gap-2">
                           <span className={selectedCollagenEntity.lymph_node_particle_flag ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-                            {selectedCollagenEntity.lymph_node_particle_flag ? 'TRUE' : 'FALSE'}
+                            {selectedCollagenEntity.lymph_node_particle_flag ? '发现可疑颗粒' : '无颗粒'}
                           </span>
                           <button
                             type="button"
                             disabled={currentSlide.review_status === 'LOCKED_SIGNED'}
                             onClick={() => setAdjudicationOpen(true)}
-                            className="text-blue-700 hover:underline font-sans font-medium disabled:opacity-40"
+                            className="text-blue-700 hover:underline font-medium disabled:opacity-40"
                           >
                             改判
                           </button>
                         </div>
                       </div>
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-600">组织坏死标志 (necrosis)</span>
-                        <span className={selectedCollagenEntity.necrosis_flag ? 'font-mono text-rose-700 font-semibold' : 'font-mono text-emerald-700'}>
-                          {selectedCollagenEntity.necrosis_flag ? 'TRUE' : 'FALSE'}
+                        <span className="text-slate-600">局部组织坏死</span>
+                        <span className={selectedCollagenEntity.necrosis_flag ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+                          {selectedCollagenEntity.necrosis_flag ? '坏死阳性' : '无坏死'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between py-1.5 border-b border-slate-100">
@@ -1002,7 +1122,7 @@ export default function App() {
                       className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded transition-colors disabled:opacity-40"
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
-                      专家可视化改判（强制原因码 R01–R10）
+                      专家复核改判（规范原因归因）
                     </button>
 
                     <div className="grid grid-cols-2 gap-2">
@@ -1040,13 +1160,13 @@ export default function App() {
                     {currentSlideHasCriticalRedline && currentSlide.review_status !== 'LOCKED_SIGNED' && (
                       <div className="flex items-start gap-1.5 text-[11px] text-rose-700 pt-1">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>硬门禁保护：请先完成当前切片安全红线改判/确认，方可解锁终版 LOCK_SIGN 签核。</span>
+                        <span>门禁保护：请先完成当前切片安全红线改判或确认，方可解锁终版锁定签核。</span>
                       </div>
                     )}
 
                     {currentSlide.review_status === 'LOCKED_SIGNED' && (
                       <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded text-[11px] text-emerald-900">
-                        已由 {currentSlide.locked_by} 锁定签核，Stage 4 受控报告已同步至验收看板。
+                        已由 {formatActorZh(currentSlide.locked_by ?? 'PATH_A').primary} 终版锁定签核，受控 A4 摘要报告已同步至验收看板。
                       </div>
                     )}
                   </div>
@@ -1056,14 +1176,19 @@ export default function App() {
               {/* Footer Reference: Time Efficiency & Principal Identity */}
               <div className="p-3 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500 space-y-1 shrink-0">
                 <div className="flex justify-between font-mono tabular-nums">
-                  <span>纯人工参考 vs. AI 辅助</span>
+                  <span className="font-sans">纯人工参考 vs. AI 辅助</span>
                   <span className="text-slate-800">
                     {currentSlide.manual_baseline_sec}s → {currentSlide.ai_assisted_sec}s
                   </span>
                 </div>
-                <div className="flex justify-between truncate">
-                  <span>签核主体（OpenBot 断言）</span>
-                  <span className="font-mono text-slate-700">{state.principal.principalId}</span>
+                <div
+                  className="flex justify-between truncate"
+                  title={`OpenBot 认证主体：${state.principal.principalId} (${state.principal.roles.join(', ')})`}
+                >
+                  <span>当前签核专家</span>
+                  <span className="font-medium text-slate-700">
+                    {formatActorZh(state.principal.principalId, state.principal.roles[0]).primary}
+                  </span>
                 </div>
               </div>
             </aside>
@@ -1102,6 +1227,13 @@ export default function App() {
         elapsedReviewSec={reviewTimerSec}
         onClose={() => setAdjudicationOpen(false)}
         onSubmit={handleAdjudicateSubmit}
+      />
+
+      {/* Phase-1 Original Slide Ingestion Drawer (Watch Folder WSI + Lightweight <=15MB Upload) */}
+      <SlideIngestDrawer
+        open={ingestDrawerOpen}
+        onClose={() => setIngestDrawerOpen(false)}
+        onIngested={handleSlideIngested}
       />
     </div>
   );
