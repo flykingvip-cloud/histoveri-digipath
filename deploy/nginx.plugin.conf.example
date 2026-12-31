@@ -15,7 +15,8 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
 
-    client_max_body_size 16m;
+    # Aligned with server.ts express.json({ limit: '24mb' }) for <=15MB Base64 direct microscopy uploads (~20MB JSON)
+    client_max_body_size 25m;
 
     # Remove any conflicting X-Frame-Options so OpenBot same-screen iframe embedding is governed
     # exclusively by the plugin's strict Content-Security-Policy: frame-ancestors allowlist.

@@ -5,10 +5,6 @@ import {
   formatReasonShortZh,
 } from '../client/clinical-labels';
 import {
-  formatEntityZh,
-  formatReasonShortZh,
-} from '../client/clinical-labels';
-import {
   REASON_CODE_DICTIONARY,
   type CollagenMetricRow,
   type ReasonCode,

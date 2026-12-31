@@ -32,12 +32,13 @@ import {
 import { AcceptanceDashboardView } from './components/AcceptanceDashboardView';
 import { AdjudicationModal } from './components/AdjudicationModal';
 import { AuditTrailDrawer } from './components/AuditTrailDrawer';
+import { ExecutivePitchDeckView, type PitchDemoTarget } from './components/ExecutivePitchDeckView';
 import { OpenBotGovernanceView } from './components/OpenBotGovernanceView';
 import { SlideIngestDrawer } from './components/SlideIngestDrawer';
 import { SlideViewerCanvas, type FocusRequest } from './components/SlideViewerCanvas';
 import type { GateCheckResult, OpenBotAssertion, Point2D, ReasonCode, WorkflowStageId } from './shared/types';
 
-type ActiveWorkspaceTab = 'workbench' | 'dashboard' | 'governance';
+type ActiveWorkspaceTab = 'workbench' | 'dashboard' | 'governance' | 'pitch';
 
 const WORKFLOW_STAGE_LABELS: Array<{ id: WorkflowStageId; short: string }> = [
   { id: 'stage_1_qc', short: '质控入组' },
@@ -54,7 +55,12 @@ export default function App() {
     return params.get('embed') === '1';
   }, []);
 
-  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>('workbench');
+  const [activeTab, setActiveTab] = useState<ActiveWorkspaceTab>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'pitch' ? 'pitch' : 'workbench';
+  });
+  const [pitchSlideIndex, setPitchSlideIndex] = useState(0);
+  const [launchedDemoFromPitch, setLaunchedDemoFromPitch] = useState(false);
   const [state, setState] = useState<WorkbenchStatePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -380,6 +386,31 @@ export default function App() {
     }, 60);
   };
 
+  const handleLaunchDemoFromPitch = (target: PitchDemoTarget) => {
+    setLaunchedDemoFromPitch(true);
+    setPitchSlideIndex(3); // Return seamlessly to Slide 4 (Non-Blackbox GLP Architecture) after Demo on Slide 3
+    if (target.type === 'acceptance-dashboard') {
+      setActiveTab('dashboard');
+      return;
+    }
+    if (target.type === 'collagen-quant') {
+      const colSlide = state?.slides.find((s) => s.category === 'COLLAGEN_SOFT_TISSUE') ?? state?.slides[0];
+      if (colSlide) {
+        handleSelectSlide(colSlide.slide_uid);
+      }
+      setActiveTab('workbench');
+      return;
+    }
+    // Default: Stent redline focus on POC-STN-004 / S07
+    const s07Alert = state?.redlineAlerts.find((a) => a.slide_uid === 'POC-STN-004' && a.entity_id === 'S07');
+    if (s07Alert) {
+      handleJumpToRedline(s07Alert.slide_uid, s07Alert.entity_id, s07Alert.focus_x, s07Alert.focus_y, s07Alert.focus_zoom);
+    } else {
+      handleSelectSlide('POC-STN-004');
+      setActiveTab('workbench');
+    }
+  };
+
   const handleSelectEntityOnCanvas = (entityId: string) => {
     setSelectedEntityId(entityId);
     const st = slideStentMetrics.find((m) => m.strut_id === entityId);
@@ -567,7 +598,7 @@ export default function App() {
     <div className="min-h-screen md:h-screen flex flex-col bg-slate-50 text-slate-900 md:overflow-hidden">
       {/* Standalone Top Bar (Automatically hidden when ?embed=1 in OpenBot host shell) */}
       {!isEmbedded && (
-        <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-4 md:px-6 flex items-center justify-between gap-4 md:gap-8">
+        <header className="app-chrome-no-print h-14 shrink-0 bg-white border-b border-slate-200 px-4 md:px-6 flex items-center justify-between gap-4 md:gap-8">
           {/* Zone 1: Single-element brand wordmark */}
           <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             数字病理临床前评价工作台
@@ -579,6 +610,7 @@ export default function App() {
               { id: 'workbench' as const, label: '阅片复核工作台' },
               { id: 'dashboard' as const, label: 'POC 验收看板与导出' },
               { id: 'governance' as const, label: 'OpenBot 底座与门禁' },
+              { id: 'pitch' as const, label: '高层汇报 PPT' },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -609,8 +641,9 @@ export default function App() {
         </header>
       )}
 
-      {/* Compact Clinical Context Ribbon (Always shown, serves as workspace switcher in ?embed=1 mode) */}
-      <div className="shrink-0 bg-slate-100/90 border-b border-slate-200 px-4 py-1.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+      {/* Compact Clinical Context Ribbon (Hidden during standalone full-canvas PPT presentation) */}
+      {(activeTab !== 'pitch' || isEmbedded) && (
+      <div className="app-chrome-no-print shrink-0 bg-slate-100/90 border-b border-slate-200 px-4 py-1.5 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
           {isEmbedded && (
             <div className="flex items-center gap-1 pr-2 border-r border-slate-300">
@@ -619,6 +652,7 @@ export default function App() {
                   { id: 'workbench', label: '阅片复核' },
                   { id: 'dashboard', label: '验收看板' },
                   { id: 'governance', label: '底座门禁' },
+                  { id: 'pitch', label: '高层汇报' },
                 ] as const
               ).map((t) => (
                 <button
@@ -686,6 +720,16 @@ export default function App() {
             <span>复核计时 {formatTimer(reviewTimerSec)}</span>
           </div>
 
+          {launchedDemoFromPitch && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('pitch')}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded whitespace-nowrap"
+            >
+              返回汇报 PPT（P04）
+            </button>
+          )}
+
           {state.runMode === 'DEMO_SEED_MODE' && (
             <button
               type="button"
@@ -699,6 +743,7 @@ export default function App() {
           )}
         </div>
       </div>
+      )}
 
       {/* Inline Toast Feedback */}
       {statusNotice && activeTab === 'workbench' && (
@@ -1204,6 +1249,14 @@ export default function App() {
       ) : activeTab === 'dashboard' ? (
         <div className="flex-1 overflow-y-auto">
           <AcceptanceDashboardView state={state} onRefreshState={refreshState} />
+        </div>
+      ) : activeTab === 'pitch' ? (
+        <div className="flex-1 min-h-0 flex flex-col">
+          <ExecutivePitchDeckView
+            initialSlideIndex={pitchSlideIndex}
+            onSlideIndexChange={setPitchSlideIndex}
+            onLaunchDemo={handleLaunchDemoFromPitch}
+          />
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto">

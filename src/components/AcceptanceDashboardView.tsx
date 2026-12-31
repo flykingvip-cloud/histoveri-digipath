@@ -23,11 +23,6 @@ import {
   formatEntityZh,
   formatLocalClinicalTime,
 } from '../client/clinical-labels';
-import {
-  formatCompareMetricZh,
-  formatEntityZh,
-  formatLocalClinicalTime,
-} from '../client/clinical-labels';
 
 interface AcceptanceDashboardViewProps {
   state: WorkbenchStatePayload;
