@@ -24,6 +24,12 @@ import {
   validateIndustryPluginManifest,
 } from '../manifest/plugin-manifest.ts';
 import { handleMcpRpc } from '../mcp/rpc-handler.ts';
+import {
+  buildControlledReportDocx,
+  buildFullComplianceZipPackage,
+  buildPocWorkbookXlsx,
+  renderControlledReportHtml,
+} from '../reports/report-exporter.ts';
 import { dataStore, DEFAULT_TENANT_ID } from '../storage/data-store.ts';
 
 export function createOpenBotRouter(): Router {
@@ -648,6 +654,7 @@ export function createOpenBotRouter(): Router {
   });
 
   router.get('/api/workbench/state', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    dataStore.syncDynamicPocReport();
     const hashCheck = dataStore.verifyHashChain();
     const animalCheck = dataStore.verifyAnimalSplitIsolation();
 
@@ -767,6 +774,7 @@ export function createOpenBotRouter(): Router {
   });
 
   router.get('/api/export/bundle', requireOpenBotAuth, (_req: AuthenticatedRequest, res: Response) => {
+    dataStore.syncDynamicPocReport();
     const bundle = dataStore.generateCsvBundle();
     res.json({
       runMode: dataStore.runMode,
@@ -777,6 +785,102 @@ export function createOpenBotRouter(): Router {
       },
       ...bundle,
     });
+  });
+
+  // Standalone A4 Printable / Offline-Readable HTML Report
+  router.get('/api/export/report/:assetId/html', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {
+    dataStore.syncDynamicPocReport();
+    const assetId = String(req.params.assetId ?? '');
+    const doc = dataStore.knowledgeDocs.find((d) => d.asset_id === assetId);
+    if (!doc) {
+      res.status(404).json({ error: 'REPORT_NOT_FOUND', message: `未找到受控报告资产 ${assetId}` });
+      return;
+    }
+    if (doc.tombstoned) {
+      res.status(410).json({ error: 'REPORT_TOMBSTONED', message: '该受控报告已执行撤权销毁，禁止导出或阅读。' });
+      return;
+    }
+    const kpi = dataStore.computeDomainKpiSnapshot();
+    const integrity = {
+      hashChain: dataStore.verifyHashChain(),
+      animalIsolation: dataStore.verifyAnimalSplitIsolation(),
+    };
+    const html = renderControlledReportHtml(doc, kpi, integrity);
+    const safeTitle = doc.title.replace(/[《》<>:"/\\|?*\s·]+/g, '_').replace(/^_+|_+$/g, '') || doc.asset_id;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.query.download === '1') {
+      const asciiFallback = `${doc.asset_id}_A4.html`;
+      const utf8Name = encodeURIComponent(`${safeTitle}_A4打印版.html`);
+      res.setHeader('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Name}`);
+    }
+    res.send(html);
+  });
+
+  // Native Microsoft Word (.docx) Controlled Report
+  router.get('/api/export/report/:assetId/docx', requireOpenBotAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      dataStore.syncDynamicPocReport();
+      const assetId = String(req.params.assetId ?? '');
+      const doc = dataStore.knowledgeDocs.find((d) => d.asset_id === assetId);
+      if (!doc) {
+        res.status(404).json({ error: 'REPORT_NOT_FOUND', message: `未找到受控报告资产 ${assetId}` });
+        return;
+      }
+      if (doc.tombstoned) {
+        res.status(410).json({ error: 'REPORT_TOMBSTONED', message: '该受控报告已执行撤权销毁，禁止导出。' });
+        return;
+      }
+      const docxBuf = await buildControlledReportDocx(doc);
+      const safeTitle = doc.title.replace(/[《》<>:"/\\|?*\s·]+/g, '_').replace(/^_+|_+$/g, '') || doc.asset_id;
+      const asciiFallback = `${doc.asset_id}.docx`;
+      const utf8Name = encodeURIComponent(`${safeTitle}.docx`);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Name}`);
+      res.setHeader('Content-Length', String(docxBuf.length));
+      res.send(docxBuf);
+    } catch (err) {
+      res.status(500).json({ error: 'DOCX_EXPORT_FAILED', message: (err as Error).message });
+    }
+  });
+
+  // Multi-Sheet Readable Chinese Excel (.xlsx) Workbook
+  router.get('/api/export/xlsx', requireOpenBotAuth, (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const xlsxBuf = buildPocWorkbookXlsx();
+      const utf8Name = encodeURIComponent('通和立泰_POC验收统计与审计汇总.xlsx');
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="tonghelitai-poc-metrics.xlsx"; filename*=UTF-8''${utf8Name}`,
+      );
+      res.setHeader('Content-Length', String(xlsxBuf.length));
+      res.send(xlsxBuf);
+    } catch (err) {
+      res.status(500).json({ error: 'XLSX_EXPORT_FAILED', message: (err as Error).message });
+    }
+  });
+
+  // Single-Click Full GLP POC Compliance Archive (.zip)
+  router.get('/api/export/package.zip', requireOpenBotAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const zipBuf = await buildFullComplianceZipPackage();
+      const utf8Name = encodeURIComponent('通和立泰_POC验收合规交付归档包.zip');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="tonghelitai-poc-compliance-package.zip"; filename*=UTF-8''${utf8Name}`,
+      );
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (err) {
+      res.status(500).json({ error: 'ZIP_EXPORT_FAILED', message: (err as Error).message });
+    }
   });
 
   router.post('/api/workbench/reset-demo', requireOpenBotAuth, (req: AuthenticatedRequest, res: Response) => {

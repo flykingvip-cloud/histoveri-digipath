@@ -193,6 +193,59 @@ export async function fetchExportBundle() {
   };
 }
 
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function fetchAuthenticatedBinary(url: string): Promise<Blob> {
+  const headers = authHeaders();
+  delete headers['Content-Type'];
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: `导出失败 (HTTP ${res.status})` }));
+    throw new Error(err.message || `导出失败 (HTTP ${res.status})`);
+  }
+  return res.blob();
+}
+
+export async function downloadReportDocx(assetId: string, filename: string): Promise<void> {
+  const blob = await fetchAuthenticatedBinary(`/api/export/report/${encodeURIComponent(assetId)}/docx`);
+  triggerBlobDownload(blob, filename.endsWith('.docx') ? filename : `${filename}.docx`);
+}
+
+export async function downloadReportHtml(assetId: string, filename: string): Promise<void> {
+  const blob = await fetchAuthenticatedBinary(`/api/export/report/${encodeURIComponent(assetId)}/html?download=1`);
+  triggerBlobDownload(blob, filename.endsWith('.html') ? filename : `${filename}.html`);
+}
+
+export async function fetchReportHtmlForPrint(assetId: string): Promise<string> {
+  const headers = authHeaders();
+  delete headers['Content-Type'];
+  const res = await fetch(`/api/export/report/${encodeURIComponent(assetId)}/html`, { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: `获取打印文档失败 (HTTP ${res.status})` }));
+    throw new Error(err.message || `获取打印文档失败 (HTTP ${res.status})`);
+  }
+  return res.text();
+}
+
+export async function downloadPocWorkbookXlsx(): Promise<void> {
+  const blob = await fetchAuthenticatedBinary('/api/export/xlsx');
+  triggerBlobDownload(blob, '通和立泰_POC验收统计与审计汇总.xlsx');
+}
+
+export async function downloadFullComplianceZip(): Promise<void> {
+  const blob = await fetchAuthenticatedBinary('/api/export/package.zip');
+  triggerBlobDownload(blob, '通和立泰_POC验收合规交付归档包.zip');
+}
+
 export async function fetchPluginManifestAndStandards() {
   const [mRes, sRes] = await Promise.all([
     fetch('/api/integration/openbot/plugin/manifest'),

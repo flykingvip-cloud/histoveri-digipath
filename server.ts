@@ -82,30 +82,6 @@ async function startServer() {
     }),
   );
 
-  // Serve the generated 12-slide editable PowerPoint (.pptx) executive pitch deck
-  app.get('/api/pitch/download.pptx', (_req: Request, res: Response) => {
-    const candidates = [
-      path.resolve(__dirname, 'public/downloads/tonghelitai-ai-strategy-deck.pptx'),
-      path.resolve(__dirname, 'dist/downloads/tonghelitai-ai-strategy-deck.pptx'),
-    ];
-    const filePath = candidates.find((p) => fs.existsSync(p));
-    if (!filePath) {
-      res.status(404).json({ error: 'PPTX 文件尚未生成' });
-      return;
-    }
-    const zhName = encodeURIComponent('通和立泰_AI智能化临床前评价战略汇报.pptx');
-    res.setHeader(
-      'Content-Type',
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    );
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="tonghelitai-ai-strategy-deck.pptx"; filename*=UTF-8''${zhName}`,
-    );
-    res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(filePath);
-  });
-
   // Mount OpenBot Plugin Layer 1/2/3 & Workbench API routes
   app.use(createOpenBotRouter());
 

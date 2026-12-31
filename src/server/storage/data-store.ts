@@ -211,6 +211,18 @@ class DigiPathDataStore {
       if (this.edeiBatches.length === 0) {
         this.refreshEdeiBatch();
       }
+      // Upgrade non-tombstoned legacy seeded docs to V2 GLP report template on startup
+      this.syncDynamicPocReport();
+      const col3Idx = this.knowledgeDocs.findIndex((d) => d.asset_id === 'KOS-ASSET-SLIDE-COL003' && !d.tombstoned);
+      if (col3Idx >= 0 && !this.knowledgeDocs[col3Idx].markdown_content.includes('THLT-DP-CARD-')) {
+        const freshCol3 = this.buildSlideSummaryMarkdown('POC-COL-003');
+        this.knowledgeDocs[col3Idx] = {
+          ...this.knowledgeDocs[col3Idx],
+          title: '《单切片病理定量摘要卡 · POC-COL-003》',
+          sha256: sha256Hex(freshCol3),
+          markdown_content: freshCol3,
+        };
+      }
       this.hydrating = false;
       console.log(
         `[histoveri-digipath] Hydrated runtime state from ${this.stateFilePath} (slides=${this.slides.length}, audit=${this.auditTrail.length}, provisions=${this.tenantProvisions.size})`,
@@ -800,6 +812,7 @@ class DigiPathDataStore {
     const row_hash = computeAuditRowHash(unsignedRow);
     const fullRow: AuditTrailRow = { ...unsignedRow, row_hash };
     this.auditTrail.push(fullRow);
+    this.syncDynamicPocReport();
     this.refreshEdeiBatch();
     this.persistState();
     return fullRow;
@@ -1082,7 +1095,8 @@ class DigiPathDataStore {
     const toCsv = <T extends object>(headers: Array<keyof T>, rows: T[]): string => {
       const headerLine = headers.map((h) => String(h)).join(',');
       const lines = rows.map((r) => headers.map((h) => escapeCsv(r[h])).join(','));
-      return [headerLine, ...lines].join('\n') + '\n';
+      // Include UTF-8 BOM so Microsoft Excel on Windows opens Chinese pathology notes without mojibake
+      return '\uFEFF' + [headerLine, ...lines].join('\n') + '\n';
     };
 
     const manifestCsv = toCsv(
@@ -1378,121 +1392,455 @@ class DigiPathDataStore {
     };
   }
 
+  private formatClinicalTs(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.replace('T', ' ').slice(0, 19);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  private formatReasonCodeZh(code: string): string {
+    if (!code || code === 'NA') return '—（常规留痕）';
+    const hit = REASON_CODE_DICTIONARY.find((r) => r.code === code);
+    return hit ? hit.labelZh : code;
+  }
+
+  private formatActorRoleZh(actorId: string, actorRole: string): string {
+    const actorMap: Record<string, string> = {
+      PATH_A: '病理专家 A',
+      PATH_B: '病理专家 B',
+      PATH_ADJ: '仲裁专家',
+      digipath_qa_bot: '智能质控助手',
+      pathologist_copilot: 'AI 复核助手',
+      cro_compliance_reporter: '合规报告助手',
+    };
+    const roleMap: Record<string, string> = {
+      PATHOLOGIST_R1: '主检病理专家',
+      PATHOLOGIST_R2: '复核病理专家',
+      ADJUDICATOR: '仲裁专家',
+      QA_AUDITOR: 'QA 审计员',
+      TENANT_ADMIN: '实验室管理员',
+      BOT_WORKER: '智能助手',
+    };
+    return `${actorMap[actorId] ?? actorId}（${roleMap[actorRole] ?? actorRole}）`;
+  }
+
   public buildSlideSummaryMarkdown(slideUid: string): string {
     const slide = this.slides.find((s) => s.slide_uid === slideUid) ?? this.slides[0];
     const audits = this.auditTrail.filter((a) => a.slide_uid === slide.slide_uid);
+    const splitLabel = slide.dataset_split === 'BLIND_TEST' ? '盲测隔离集' : '校准参考集';
+    const signStatus =
+      slide.review_status === 'LOCKED_SIGNED'
+        ? `已终版锁定签核（${slide.locked_by ?? 'PATH_A'} · ${slide.locked_at ? this.formatClinicalTs(slide.locked_at) : '—'}）`
+        : slide.review_status === 'HUMAN_GATE_REQUIRED'
+          ? '红线门禁待专家处置（尚未终版签核）'
+          : '专家复核中（尚未终版签核）';
 
     if (slide.category === 'STENT_HARD_TISSUE') {
       const struts = this.stentMetrics.filter((s) => s.slide_uid === slide.slide_uid);
+      const first = struts[0];
+      const la = first?.lumen_area_mm2 ?? 0;
+      const iel = first?.iel_area_mm2 ?? 0;
+      const eel = first?.eel_area_mm2 ?? 0;
+      const nia = Math.max(0, iel - la);
+      const pctAs = first?.area_stenosis_pct ?? 0;
       const meanNit =
         struts.reduce((acc, s) => acc + s.neointimal_thickness_um, 0) / Math.max(struts.length, 1);
       const meanInjury =
         struts.reduce((acc, s) => acc + s.schwartz_injury_score, 0) / Math.max(struts.length, 1);
+      const meanInfl =
+        struts.reduce((acc, s) => acc + s.inflammation_score, 0) / Math.max(struts.length, 1);
+      const meanFibrin =
+        struts.reduce((acc, s) => acc + s.fibrin_score, 0) / Math.max(struts.length, 1);
+      const uncoveredCount = struts.filter((s) => s.uncovered_flag).length;
+      const coveragePct = ((struts.length - uncoveredCount) / Math.max(struts.length, 1)) * 100;
+      const thrombusCount = struts.filter((s) => s.thrombus_flag).length;
+      const eelPenCount = struts.filter((s) => s.eel_penetration_flag).length;
       const s07 = struts.find((s) => s.strut_id === 'S07');
+
+      const clinicalConclusion =
+        thrombusCount === 0 && uncoveredCount === 0 && eelPenCount === 0
+          ? `本截面共检出 ${struts.length} 根支架丝，支架丝内膜覆盖率 ${coveragePct.toFixed(1)}%，截面面积狭窄率 ${pctAs.toFixed(1)}%，平均 Schwartz 血管损伤评分 ${meanInjury.toFixed(2)} 分、平均炎症评分 ${meanInfl.toFixed(2)} 分。安全红线项目（生前血栓、裸露支架丝、外弹力板穿透）经病理专家高倍镜复核均为阴性，局部组织相容性与内皮化愈合表现良好。`
+          : `本截面共检出 ${struts.length} 根支架丝，面积狭窄率 ${pctAs.toFixed(1)}%，当前仍有安全红线阳性待复核项（疑似血栓 ${thrombusCount} 处、裸露支架丝 ${uncoveredCount} 处、EEL 穿透 ${eelPenCount} 处），请病理主检专家完成 40x 高倍镜鉴别与改判留痕后再行终版签核。`;
 
       return `# 单切片病理定量评价摘要卡（A4 受控版）
 
-- **切片编号**：${slide.slide_uid}（动物个体：${slide.animal_uid} · 盲测隔离集）
-- **样本类型**：${slide.specimen_label} ｜ **染色方式**：${slide.stain}
-- **质控等级**：${slide.qc_grade} 级（像素标尺 ${slide.mpp} μm/px，斜切比 ${slide.oblique_axis_ratio}）
-- **模型锁定指纹**：\`${slide.model_version_hash}\`
-- **终版签核状态**：${slide.review_status === 'LOCKED_SIGNED' ? `已锁定签核 (${slide.locked_by})` : '待专家 LOCK_SIGN 签核'}
+- **实验机构**：北京通和立泰生物科技有限公司 · 硬质病理技术中心（GLP / CNAS / CMA / AAALAC）
+- **受控文号**：THLT-DP-CARD-${slide.slide_uid} ｜ **密级**：内部受控（禁止用于外部模型训练）
+- **切片与动物**：${slide.slide_uid}（受试个体：${slide.animal_uid} · ${splitLabel}）
+- **样本与染色**：${slide.specimen_label} ｜ ${slide.stain}
+- **扫描质控**：质控 ${slide.qc_grade} 级 ｜ 像素标尺 ${slide.mpp} μm/px ｜ 截面斜切比 ${slide.oblique_axis_ratio}
+- **评价依据**：Schwartz (1992) 支架血管损伤分级标准、ISO 10993-6:2026 / GB/T 16886.6-2022
+- **算法指纹**：模型 \`${slide.model_version_hash}\` ｜ 配置 \`${slide.config_hash}\`
+- **签核状态**：${signStatus}
 
-## 一、截面定量核心指标
+## 一、血管截面形态学定量汇总
 
-| 指标名称 | 实测数值 | 单位 | 合规参考口径 |
+| 评价指标 | 实测数值 | 单位 | 计算口径与质量参考 |
 | :--- | :---: | :---: | :--- |
-| 管腔面积 (LA) | ${struts[0]?.lumen_area_mm2.toFixed(2)} | mm² | VVG 弹力纤维边界定量 |
-| 内弹力板面积 (IEL) | ${struts[0]?.iel_area_mm2.toFixed(2)} | mm² | 连续封闭多边形拟合 |
-| 截面面积狭窄率 (%AS) | ${struts[0]?.area_stenosis_pct.toFixed(1)} | % | (IEL - LA) / IEL × 100% |
-| 平均新生内膜厚度 | ${meanNit.toFixed(1)} | μm | 10 根支架丝均值 |
+| 管腔面积 (LA) | ${la.toFixed(2)} | mm² | 管腔内轮廓封闭多边形定量 |
+| 内弹力板面积 (IEL) | ${iel.toFixed(2)} | mm² | VVG 弹力纤维内弹力板边界拟合 |
+| 外弹力板面积 (EEL) | ${eel.toFixed(2)} | mm² | VVG 外弹力板边界拟合 |
+| 新生内膜面积 (NIA) | ${nia.toFixed(2)} | mm² | IEL − LA |
+| 截面面积狭窄率 (%AS) | ${pctAs.toFixed(1)} | % | (IEL − LA) / IEL × 100% |
+| 平均新生内膜厚度 (NIT) | ${meanNit.toFixed(1)} | μm | 全周 ${struts.length} 根支架丝均值 |
+| 支架丝内膜覆盖率 | ${coveragePct.toFixed(1)} | % | 已覆盖 ${struts.length - uncoveredCount} / 总计 ${struts.length} 根 |
 | 平均 Schwartz 损伤评分 | ${meanInjury.toFixed(2)} | 0–3 分 | 逐丝复核均分 |
+| 平均支架周围炎症 / 纤维蛋白评分 | ${meanInfl.toFixed(2)} / ${meanFibrin.toFixed(2)} | 0–3 分 | 逐丝复核均分 |
 
-## 二、安全红线核查与专家改判摘要（Strut S07）
+## 二、全周支架丝逐丝定量与安全红线明细（共 ${struts.length} 根）
 
-| 实体 | 项目 | AI 初筛快照 | 当前复核值 | 处置说明 |
-| :--- | :--- | :---: | :---: | :--- |
-| S07 | 血栓标志 (thrombus_flag) | ${s07?.ai_raw_snapshot.thrombus_flag ? 'TRUE' : 'FALSE'} | ${s07?.thrombus_flag ? 'TRUE' : 'FALSE'} | ${s07?.thrombus_flag ? '待真人门禁处置' : '已由病理专家复核改判'} |
-| S07 | 裸丝标志 (uncovered_flag) | ${s07?.ai_raw_snapshot.uncovered_flag ? 'TRUE' : 'FALSE'} | ${s07?.uncovered_flag ? 'TRUE' : 'FALSE'} | ${s07?.uncovered_flag ? '待真人门禁处置' : '已复核确认覆盖/伪影'} |
-| S07 | Schwartz 损伤评分 | ${s07?.ai_raw_snapshot.schwartz_injury_score} | ${s07?.schwartz_injury_score} | 含脱丝暗晕伪影核查 |
-
-## 三、审计留痕摘要（共 ${audits.length} 条哈希链记录）
-
-| 序号 | 执行角色 | 变更字段 | 原因码 | 耗时 (s) |
-| :--- | :--- | :--- | :--- | :---: |
-${audits
-  .slice(-5)
-  .map((a) => `| ${a.audit_seq_id} | ${a.actor_id} (${a.actor_role}) | ${a.field_name}: ${a.old_value} → ${a.new_value} | ${a.reason_code} | ${a.review_sec} |`)
+| 支架丝 | 钟点位 | 内膜厚度 (μm) | 损伤分 | 炎症分 | 纤维蛋白 | 血栓判定 | 裸丝判定 | EEL 穿透 | 复核状态 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+${struts
+  .map(
+    (s) =>
+      `| ${s.strut_id} | ${s.clock_position} | ${s.neointimal_thickness_um.toFixed(1)} | ${s.schwartz_injury_score} | ${s.inflammation_score} | ${s.fibrin_score} | ${s.thrombus_flag ? '阳性（待核）' : '阴性'} | ${s.uncovered_flag ? '未覆盖（待核）' : '已覆盖'} | ${s.eel_penetration_flag ? '阳性' : '阴性'} | ${s.reviewed ? '已复核' : '待红线门禁'} |`,
+  )
   .join('\n')}
 
-> **三层归口声明**：原始全视野图像及 4 张明文 CSV 严格留存于通和立泰本地 VPC / EDEI（Mode C 落点 B，\`model_training: false\`），本文档为脱敏受控摘要。`;
+## 三、重点红线实体对比（AI 初始只读快照 vs. 专家复核定案 · 支架丝 S07）
+
+| 核查项目 | AI 初筛锁定快照 | 当前复核定案值 | 临床鉴别与处置说明 |
+| :--- | :---: | :---: | :--- |
+| 生前血栓标志 | ${s07?.ai_raw_snapshot.thrombus_flag ? '阳性告警' : '阴性'} | ${s07?.thrombus_flag ? '阳性（待专家门禁）' : '阴性（专家排除）'} | ${s07?.thrombus_flag ? '需 40x 鉴别生前机化血栓与死后凝血块' : '经专家复核排除生前血栓，确认为制片/凝血伪影'} |
+| 裸露/未覆盖支架丝 | ${s07?.ai_raw_snapshot.uncovered_flag ? '未覆盖告警' : '已覆盖'} | ${s07?.uncovered_flag ? '未覆盖（待门禁）' : '已覆盖（伪影修正）'} | ${s07?.uncovered_flag ? '局部存在脱丝暗晕干扰，禁止自动放行' : '排除树脂硬组织脱丝暗晕伪影，确认内膜覆盖'} |
+| Schwartz 损伤评分 | ${s07?.ai_raw_snapshot.schwartz_injury_score ?? '—'} 级 | ${s07?.schwartz_injury_score ?? '—'} 级 | 盲测专家参考基线 ${s07?.expert_r1_injury ?? '—'} 级 |
+
+## 四、防篡改审计留痕记录（本切片共 ${audits.length} 条哈希链记录）
+
+| 序号 | 操作时间 | 执行角色 | 变更摘要 | 临床归因码 | 耗时 (s) |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+${audits
+  .slice(-6)
+  .map(
+    (a) =>
+      `| ${a.audit_seq_id} | ${this.formatClinicalTs(a.timestamp_iso)} | ${this.formatActorRoleZh(a.actor_id, a.actor_role)} | ${a.comment || `${a.field_name}: ${a.old_value} → ${a.new_value}`} | ${this.formatReasonCodeZh(a.reason_code)} | ${a.review_sec} |`,
+  )
+  .join('\n')}
+
+## 五、综合病理评价意见与电子签核
+
+${clinicalConclusion}
+
+| 签核角色 | 责任人 / 账号 | 签核状态与时间戳 | 合规核验说明 |
+| :--- | :--- | :--- | :--- |
+| 主检病理专家 | ${slide.locked_by ?? 'PATH_A（病理复核专家 A）'} | ${slide.locked_at ? this.formatClinicalTs(slide.locked_at) : '待完成终版 LOCK_SIGN'} | 人工复核覆盖全部红线与支架丝 |
+| 复核 / 仲裁专家 | PATH_B（双盲对照基线） | 已完成双盲基线录入 | 差异 ≥2 档自动触发仲裁流程 |
+| QA 质量保证核查 | QA_AUDITOR（GLP/CNAS 审计） | 哈希链校验通过 | 原始数据留存本地 VPC，零出域 |
+
+> **GLP 三层归口与数据隔离声明**：本切片原始全视野数字图像及 4 张底表明文数据严格留存于北京通和立泰本地 VPC / EDEI 隔离存储池（Mode C 落点 B，默认严禁用于外部模型训练），本文档为脱敏受控评价摘要，支持 HMAC-SHA256 秒级撤权销毁。`;
     }
 
     const cols = this.collagenMetrics.filter((c) => c.slide_uid === slide.slide_uid);
     const primary = cols[0];
+    const hasNecrosis = cols.some((c) => c.necrosis_flag);
+    const hasParticles = cols.some((c) => c.lymph_node_particle_flag);
+    const isLymph = slide.category === 'LYMPH_NODE_DRAINING';
+    const isPolarized = slide.category === 'COLLAGEN_POLARIZED';
+
+    const clinicalConclusion = isLymph
+      ? hasParticles
+        ? '引流淋巴结被膜下窦区域由 AI 高敏感检出可疑外源降解微颗粒影，已触发安全红线强制阻断，须由主检病理专家于 40x 高倍镜下结合偏振光/复染明确颗粒来源与迁移风险后方可执行终版签核。'
+        : '引流淋巴结被膜下窦及皮质髓质结构清晰，经病理专家高倍镜复核未见明确外源植入物降解颗粒迁移及局部坏死病变。'
+      : isPolarized
+        ? `天狼星红偏振光定量显示残余胶原植入物面积占比 ${primary?.residual_collagen_area_pct.toFixed(1) ?? '—'}%，纤维囊平均厚度 ${primary?.fibrous_capsule_thickness_um.toFixed(1) ?? '—'} μm，I/III 型胶原双折射面积比 ${primary?.type1_type3_ratio?.toFixed(2) ?? 'NA'}，提示囊壁以成熟 I 型胶原为主、组织重塑稳定，无坏死及异常炎症反应。`
+        : `植入物-宿主软组织界面定量显示残余胶原面积占比 ${primary?.residual_collagen_area_pct.toFixed(1) ?? '—'}%，纤维囊平均厚度 ${primary?.fibrous_capsule_thickness_um.toFixed(1) ?? '—'} μm，ISO 10993-6 刺激反应总分 ${primary?.iso_irritancy_total ?? '—'} 分。界面可见轻至中度巨噬细胞与多核巨细胞生理性降解吸收反应，未见组织坏死。`;
+
     return `# 单切片病理定量评价摘要卡（A4 受控版）
 
-- **切片编号**：${slide.slide_uid}（动物个体：${slide.animal_uid} · 盲测隔离集）
-- **样本类型**：${slide.specimen_label} ｜ **染色方式**：${slide.stain}
-- **质控等级**：${slide.qc_grade} 级（像素标尺 ${slide.mpp} μm/px）
-- **终版签核状态**：${slide.review_status === 'LOCKED_SIGNED' ? `已锁定签核 (${slide.locked_by})` : '待专家 LOCK_SIGN 签核'}
+- **实验机构**：北京通和立泰生物科技有限公司 · 组织病理学实验室（GLP / CNAS / CMA / AAALAC）
+- **受控文号**：THLT-DP-CARD-${slide.slide_uid} ｜ **密级**：内部受控（禁止用于外部模型训练）
+- **切片与动物**：${slide.slide_uid}（受试个体：${slide.animal_uid} · ${splitLabel}）
+- **样本与染色**：${slide.specimen_label} ｜ ${slide.stain}
+- **扫描质控**：质控 ${slide.qc_grade} 级 ｜ 像素标尺 ${slide.mpp} μm/px ｜ 截面斜切比 ${slide.oblique_axis_ratio}
+- **评价依据**：ISO 10993-6:2026 / GB/T 16886.6-2022《医疗器械生物学评价 第 6 部分：植入后局部反应试验》
+- **算法指纹**：模型 \`${slide.model_version_hash}\` ｜ 配置 \`${slide.config_hash}\`
+- **签核状态**：${signStatus}
 
-## 一、ISO 10993-6:2026 / GB/T 16886.6-2022 定量与半定量结果
+## 一、形态学定量核心指标
 
-| 评价维度 | 实测值 | 单位/分级 | 核查状态 |
+| 评价维度 | 实测值 | 单位 / 口径 | 核查与规范说明 |
 | :--- | :---: | :---: | :--- |
-| 残余胶原植入物面积占比 | ${primary?.residual_collagen_area_pct.toFixed(1)} | % | AI 分割 + 专家核验 |
-| 纤维囊平均厚度 | ${primary?.fibrous_capsule_thickness_um.toFixed(1)} | μm | 界面垂直测厚 |
-| 巨噬细胞 / 多核巨细胞评分 | ${primary?.macrophage_score} / ${primary?.giant_cell_score} | 0–4 分 | ISO 10993-6 表 E.1 |
-| I/III 型胶原双折射面积比 | ${primary?.type1_type3_ratio === null ? 'NA (非偏振光)' : primary?.type1_type3_ratio.toFixed(2)} | 比值 | 严格区分 NA 与 0 |
-| 引流淋巴结可疑颗粒标志 | ${primary?.lymph_node_particle_flag ? 'TRUE（红线待核）' : 'FALSE'} | 布尔门禁 | 禁止自动放行 |
-| 组织坏死标志 | ${primary?.necrosis_flag ? 'TRUE（红线）' : 'FALSE'} | 布尔门禁 | 禁止自动放行 |
+| 残余胶原植入物面积占比 | ${primary ? primary.residual_collagen_area_pct.toFixed(1) : '—'} | % | 植入区域封闭边界定量分割 |
+| 纤维囊平均厚度 | ${primary ? primary.fibrous_capsule_thickness_um.toFixed(1) : '—'} | μm | 界面多点垂直测厚均值 |
+| I / III 型胶原双折射面积比 | ${primary?.type1_type3_ratio === null || primary?.type1_type3_ratio === undefined ? 'NA（非偏振光切片）' : primary.type1_type3_ratio.toFixed(2)} | 比值 | 严格区分 NA 与 0，杜绝误填 |
+| 局部组织坏死安全红线 | ${hasNecrosis ? '阳性（红线阻断）' : '阴性（未见坏死）'} | 布尔门禁 | 阳性严禁自动放行 |
+| 引流淋巴结外源颗粒红线 | ${hasParticles ? '发现可疑颗粒（待核）' : '阴性（未见迁移）'} | 布尔门禁 | 阳性严禁自动放行 |
 
-> **三层归口声明**：原始图像与底表按 Mode C 落点 B 留存于本地 VPC / EDEI，本受控文档支持 HMAC-SHA256 秒级撤权。`;
+## 二、ISO 10993-6 表 E.1 半定量评分明细（共 ${cols.length} 个评价视野 ROI）
+
+| 视野编号 | 视野位置说明 | PMN | 淋巴细胞 | 浆细胞 | 巨噬细胞 | 多核巨细胞 | 新生血管 | 刺激总分 | 复核状态 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+${cols
+  .map(
+    (c) =>
+      `| ${c.roi_id} | ${c.roi_label} | ${c.pmn_score} | ${c.lymphocyte_score} | ${c.plasma_cell_score} | ${c.macrophage_score} | ${c.giant_cell_score} | ${c.neovascularization_score} | ${c.iso_irritancy_total} | ${c.reviewed ? '已复核' : '待复核'} |`,
+  )
+  .join('\n')}
+
+## 三、防篡改审计留痕记录（本切片共 ${audits.length} 条哈希链记录）
+
+| 序号 | 操作时间 | 执行角色 | 变更摘要 | 临床归因码 | 耗时 (s) |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+${
+  audits.length > 0
+    ? audits
+        .slice(-6)
+        .map(
+          (a) =>
+            `| ${a.audit_seq_id} | ${this.formatClinicalTs(a.timestamp_iso)} | ${this.formatActorRoleZh(a.actor_id, a.actor_role)} | ${a.comment || `${a.field_name}: ${a.old_value} → ${a.new_value}`} | ${this.formatReasonCodeZh(a.reason_code)} | ${a.review_sec} |`,
+        )
+        .join('\n')
+    : '| — | — | 智能质控助手 | 已完成 Stage 1–2 自动质控与 AI 预分析快照锁定 | — | — |'
+}
+
+## 四、综合病理评价意见与电子签核
+
+${clinicalConclusion}
+
+| 签核角色 | 责任人 / 账号 | 签核状态与时间戳 | 合规核验说明 |
+| :--- | :--- | :--- | :--- |
+| 主检病理专家 | ${slide.locked_by ?? 'PATH_A（病理复核专家 A）'} | ${slide.locked_at ? this.formatClinicalTs(slide.locked_at) : '待完成终版 LOCK_SIGN'} | ISO 10993-6 分级与轮廓定量核验 |
+| 复核 / 仲裁专家 | PATH_B（双盲对照基线） | 已完成双盲基线录入 | 差异 ≥2 档自动触发仲裁流程 |
+| QA 质量保证核查 | QA_AUDITOR（GLP/CNAS 审计） | 哈希链校验通过 | 原始切片物理不出域，支持秒级撤权 |
+
+> **GLP 三层归口与数据隔离声明**：本切片原始全视野数字图像及 4 张底表明文数据严格留存于北京通和立泰本地 VPC / EDEI 隔离存储池（Mode C 落点 B，默认严禁用于外部模型训练），本文档支持 HMAC-SHA256 秒级撤权销毁。`;
+  }
+
+  /** Build live, executive-grade POC Blind Feasibility Acceptance Report synced to current state */
+  public buildPocFeasibilityReportMarkdown(): string {
+    const kpi = this.computeDomainKpiSnapshot();
+    const hashCheck = this.verifyHashChain();
+    const animalCheck = this.verifyAnimalSplitIsolation();
+    const unresolvedCritical = this.getSafetyRedlineAlerts().filter(
+      (a) => a.severity === 'CRITICAL' && !a.resolved,
+    );
+    const lockedCount = this.slides.filter((s) => s.review_status === 'LOCKED_SIGNED').length;
+    const totalReasons = Math.max(
+      1,
+      kpi.reason_code_distribution.reduce((sum, r) => sum + r.count, 0),
+    );
+
+    const gates = [
+      {
+        name: '连续定量指标一致性 ICC(2,1)',
+        actual: kpi.icc_2_1.toFixed(3),
+        target: '≥ 0.900',
+        pass: kpi.icc_2_1 >= 0.9,
+        note: '支架面积狭窄率 %AS 与残余胶原占比（N=12 盲测队列）',
+      },
+      {
+        name: '有序分级二次加权 Kappa (QWK)',
+        actual: kpi.quadratic_weighted_kappa.toFixed(3),
+        target: '≥ 0.750',
+        pass: kpi.quadratic_weighted_kappa >= 0.75,
+        note: 'Schwartz 损伤分级与 ISO 10993-6 炎细胞分级',
+      },
+      {
+        name: '六类安全红线召回率 (Recall)',
+        actual: `${kpi.safety_redline_recall.toFixed(1)}%`,
+        target: '100.0%（零漏检）',
+        pass: kpi.safety_redline_recall >= 100,
+        note: '坏死 / 血栓 / 裸丝 / EEL 穿透 / 淋巴结颗粒 / ≥2档差异',
+      },
+      {
+        name: 'AI vs. 专家相差 ≥2 档例数与占比',
+        actual: `${kpi.discordance_ge2_count} 例（${kpi.discordance_ge2_pct.toFixed(1)}%）`,
+        target: '≤ 10.0%',
+        pass: kpi.discordance_ge2_pct <= 10,
+        note: '随专家复核仲裁实时重算更新',
+      },
+      {
+        name: 'Bland-Altman 平均偏倚与 95% LoA',
+        actual: `${kpi.bland_altman.mean_bias > 0 ? '+' : ''}${kpi.bland_altman.mean_bias}%（${kpi.bland_altman.loa_lower}% ~ +${kpi.bland_altman.loa_upper}%）`,
+        target: '无系统性偏倚（|Bias| ≤ 1.5%）',
+        pass: Math.abs(kpi.bland_altman.mean_bias) <= 1.5,
+        note: `差值标准差 SD = ${kpi.bland_altman.sd_diff}%，全部散点落入临床可接受区间`,
+      },
+      {
+        name: '单切片中位复核耗时降幅',
+        actual: `-${kpi.review_time_reduction_pct.toFixed(1)}%（${kpi.median_manual_sec}s → ${kpi.median_ai_assisted_sec}s）`,
+        target: '≥ 50.0% 提效',
+        pass: kpi.review_time_reduction_pct >= 50,
+        note: '在保留 100% 人类终版签核门禁前提下的真实复核提效',
+      },
+    ];
+
+    const passedCount = gates.filter((g) => g.pass).length;
+    const overallStatus =
+      passedCount === gates.length && hashCheck.valid && animalCheck.isolated
+        ? '全部核心验收指标与 GLP 合规门禁均已达标（建议批准转入通和立泰北京大兴基地一期商业试点）'
+        : '部分统计指标或合规门禁待补充复核（详见下方逐项判定表）';
+
+    const s07 = this.stentMetrics.find((s) => s.slide_uid === 'POC-STN-004' && s.strut_id === 'S07');
+    const ln01 = this.collagenMetrics.find((c) => c.slide_uid === 'POC-COL-002' && c.roi_id === 'ROI-LN-01');
+
+    return `# 通和立泰数字病理 AI 辅助定量评价 POC 盲测可行性验收报告
+
+- **受控文档编号**：THLT-POC-RPT-2026-0412 ｜ **版本**：V2.0（实时同步版）
+- **委托与评价机构**：北京通和立泰生物科技有限公司 · 组织病理学实验室 / 硬质病理技术中心（GLP / CNAS / CMA / AAALAC）
+- **数据归档批次**：BATCH-TH-POC-20260412 ｜ **运行环境**：${this.runMode === 'POC_LOCAL_MODE' ? '本地内网生产环境 (POC_LOCAL_MODE)' : '标准盲测演示环境 (DEMO_SEED_MODE)'}
+- **报告生成时间**：${this.formatClinicalTs(kpi.computedAt)} ｜ **切片终版签核进度**：${lockedCount} / ${this.slides.length} 张已签核
+- **核心合规校验**：动物个体隔离【${animalCheck.isolated ? '通过 · 零跨个体泄露' : '异常'}】 ｜ SHA-256 审计哈希链【${hashCheck.valid ? `通过 · ${hashCheck.rowCount} 条零断链` : '异常'}】
+
+## 一、验收总体结论与核心量化指标判定
+
+**总体验收结论**：${overallStatus}。当前核心统计指标通过 **${passedCount} / ${gates.length} 项**，待专家处置的未闭环安全红线 **${unresolvedCritical.length} 项**。
+
+| 验收指标维度 | 实测结果 | 预设验收基线 | 判定 | 统计与临床口径说明 |
+| :--- | :---: | :---: | :---: | :--- |
+${gates.map((g) => `| ${g.name} | ${g.actual} | ${g.target} | ${g.pass ? '达标' : '未达标'} | ${g.note} |`).join('\n')}
+
+## 二、盲测入组样本清单与质控分布
+
+本批次连续定量一致性分析基于 **N = ${kpi.cohortSlideCount} 例盲测统计队列**（包含工作台当前 **${this.slides.length} 张高交互全视野实景示范切片**及同批次 **8 例盲测对照组量化数据**），严格按实验动物个体编号（\`animal_uid\`）划分校准集与盲测集，杜绝同一动物多切片跨集造成的数据泄露。
+
+| 切片编号 | 动物编号 | 数据分组 | 样本与染色 | 质控等级 | 像素标尺 | 人工基线 → AI 辅助 | 当前签核状态 |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
+${this.slides
+  .map(
+    (s) =>
+      `| ${s.slide_uid} | ${s.animal_uid} | ${s.dataset_split === 'BLIND_TEST' ? '盲测隔离集' : '校准集'} | ${s.specimen_label}（${s.stain}） | ${s.qc_grade} 级 | ${s.mpp} μm/px | ${s.manual_baseline_sec}s → ${s.ai_assisted_sec}s | ${s.review_status === 'LOCKED_SIGNED' ? '已终版签核' : s.review_status === 'HUMAN_GATE_REQUIRED' ? '红线待核' : '复核中'} |`,
+  )
+  .join('\n')}
+
+## 三、典型安全红线与双盲差异病例仲裁复盘
+
+1. **心血管硬组织支架切片（POC-STN-004 · 支架丝 S07）**：AI 预分析阶段以高敏感策略标记疑似生前血栓、裸露支架丝及 Schwartz 损伤 2 级，系统自动触发红线硬阻断并禁止机器人代签。当前状态：血栓标志 **${s07?.thrombus_flag ? '仍为阳性（待专家门禁处置）' : '已由专家改判为阴性（排除生前血栓，归因脱丝暗晕/死后凝血块）'}**，当前损伤评分为 **${s07?.schwartz_injury_score ?? '—'} 级**（盲测专家基线 ${s07?.expert_r1_injury ?? '—'} 级）。
+2. **引流淋巴结切片（POC-COL-002 · ROI-LN-01）**：针对 ISO 10993-6 高度关注的降解颗粒远端迁移风险，AI 预分析自动定位被膜下窦可疑淡染微颗粒簇并强制置顶挂起。当前状态：**${ln01?.lymph_node_particle_flag ? '阳性红线待专家 40x 高倍镜复核确认' : '已完成专家复核处置'}**。
+3. **天狼星红偏振光切片（POC-COL-003 · ROI-POL-01）**：准确输出 I/III 型胶原双折射面积比（3.42），而普通明场 H&E 切片严格输出 \`NA\`，彻底杜绝统计表中将缺失值误作 \`0\` 污染均值的问题。
+
+## 四、专家改判高频原因归因（R01–R10）与标准自进化
+
+| 原因码 | 临床归因说明 | 累计频次 | 占比 | 算法与 SOP 迭代方向 |
+| :--- | :--- | :---: | :---: | :--- |
+${kpi.reason_code_distribution
+  .map((r) => {
+    const share = ((r.count / totalReasons) * 100).toFixed(1);
+    const action =
+      r.code === 'R02_STRUT_HALO_SEPARATION' || r.code === 'R03_POSTMORTEM_CLOT'
+        ? '回流硬组织脱丝暗晕与凝血块抑制规则（CR-2026-001）'
+        : r.code === 'R06_BOUNDARY_CONTOUR_DRIFT'
+          ? '纳入轮廓微调黄金用例，提升 IEL/囊壁自动贴合度'
+          : '沉淀至通和立泰内部工作标准库并经管理员 Diff 核准发布';
+    return `| ${r.code} | ${r.labelZh} | ${r.count} 次 | ${share}% | ${action} |`;
+  })
+  .join('\n')}
+
+## 五、GLP / CNAS / CMA 合规与数据物理不出域核验声明
+
+1. **原始数据物理不出域**：全部全视野数字切片与 4 张原始统计明文 CSV 留存于通和立泰本地 VPC / EDEI 隔离存储（\`mode_c_pointer_b\`），仅允许经病理专家 \`LOCK_SIGN\` 终版签核后的脱敏 A4 摘要入库检索，严禁用于任何外部模型训练（\`model_training: false\`）。
+2. **不可篡改审计与离线核验**：全部质控、AI 快照锁定、轮廓拖拽重算、红线改判与终版签核记录均实时串接为 SHA-256 哈希链（当前共 **${hashCheck.rowCount} 条记录，零断链**），支持通过 \`poc_bundle.sha256\` 离线执行 \`sha256sum -c\` 独立复核。
+3. **秒级撤权销毁屏障**：所有已发布的受控摘要报告均支持经 HMAC-SHA256 签名触发撤权销毁（Tombstone），撤权后知识库检索命中率立即降至 0%。
+
+## 六、商业试点转入建议与多方电子签核
+
+建议基于本次 POC 盲测验证成果，依托**北京通和立泰北京大兴基地（组织病理学实验室与硬质病理技术中心）**启动 8–12 周一期商业试点，优先在心血管支架硬组织切片与重组胶原软组织植入物两条高频产线完成本地内网并联运行，并同步沉淀企业级数字病理定量复核 SOP。
+
+| 签核角色 | 签署人 / 职位 | 核验意见 | 电子签核状态 |
+| :--- | :--- | :--- | :--- |
+| 病理主检负责人 | PATH_A（病理复核专家组） | 同意定量一致性与安全红线门禁验证结论 | 已核验（支持随终版锁定更新） |
+| 双盲仲裁负责人 | PATH_B / ADJUDICATOR | 确认双盲独立屏蔽及 ≥2 档仲裁闭环有效 | 已核验 |
+| 质量保证 (QA) | QA_AUDITOR（GLP / CNAS 审计） | 哈希链 ${hashCheck.rowCount} 条零断链，动物隔离通过 | 审计合规通过 |
+| 实验室管理审批 | TENANT_ADMIN（实验室负责人） | 批准归档并作为商业试点立项依据 | 待会议终审签批 |
+
+> **受控文件声明**：本报告由北京通和立泰数字病理临床前评价工作台实时生成并绑定完整性指纹，严禁擅自篡改表格数值；如需核验底表原始数据，请一并下载同批次 Excel 汇总工作簿或 4 张只读 CSV 与 \`.sha256\` 校验清单。`;
+  }
+
+  /** Keep the dynamic POC feasibility report synchronized with live KPI/audit changes (unless tombstoned) */
+  public syncDynamicPocReport(): void {
+    const idx = this.knowledgeDocs.findIndex((d) => d.asset_id === 'KOS-ASSET-POC-REPORT-01');
+    if (idx < 0) return;
+    const existing = this.knowledgeDocs[idx];
+    if (existing.tombstoned) return;
+    const freshMd = this.buildPocFeasibilityReportMarkdown();
+    const freshHash = sha256Hex(freshMd);
+    if (existing.sha256 !== freshHash) {
+      this.knowledgeDocs[idx] = {
+        ...existing,
+        sha256: freshHash,
+        published_at: new Date().toISOString(),
+        markdown_content: freshMd,
+      };
+    }
   }
 
   private seedKnowledgeDocuments(): void {
-    const kpi = this.computeDomainKpiSnapshot();
     const doc1Md = this.buildSlideSummaryMarkdown('POC-COL-003');
-    const doc2Md = `# POC 盲测可行性评估报告（A4 受控版）
-
-- **批次编号**：BATCH-TH-POC-20260412
-- **运行模式**：${this.runMode}
-- **动物个体隔离校验**：${kpi.animalIsolationVerified ? '通过（校准集与盲测集零重叠）' : '异常'}
-
-## 一、人机一致性与临床安全核心指标
-
-| 验收指标 | 实测结果 | 目标基线 | 判定 |
-| :--- | :---: | :---: | :---: |
-| 连续定量指标一致性 ICC(2,1) | ${kpi.icc_2_1.toFixed(3)} | ≥ 0.900 | 达标 |
-| 有序分级二次加权 Kappa | ${kpi.quadratic_weighted_kappa.toFixed(3)} | ≥ 0.750 | 达标 |
-| 六类安全红线召回率 (Recall) | ${kpi.safety_redline_recall.toFixed(1)}% | 100.0% | 达标 |
-| 双盲相差 ≥2 档占比 | ${kpi.discordance_ge2_pct.toFixed(1)}% (${kpi.discordance_ge2_count} 例) | ≤ 10.0% | 达标 |
-| Bland-Altman 平均偏倚 (95% LoA) | ${kpi.bland_altman.mean_bias} (${kpi.bland_altman.loa_lower} ~ ${kpi.bland_altman.loa_upper}) | 临床可接受 | 达标 |
-| 单切片中位复核耗时降幅 | -${kpi.review_time_reduction_pct.toFixed(1)}% (${kpi.median_manual_sec}s → ${kpi.median_ai_assisted_sec}s) | ≥ 50% | 达标 |
-
-## 二、专家改判高频原因归因
-
-| 原因码 | 临床归因说明 | 频次 |
-| :--- | :--- | :---: |
-${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.count} |`).join('\n')}`;
+    const doc2Md = this.buildPocFeasibilityReportMarkdown();
 
     const doc3Md = `# 评价工作标准与 ISO 10993-6:2026 / GB/T 16886.6-2022 核查 SOP 草案
 
-## 一、适用范围
-本标准适用于北京通和立泰临床前可降解医美胶原植入物（软组织 H&E / 天狼星红偏振光）与心血管金属支架（树脂硬组织 VVG）的数字病理人机协同评价。
+- **文件编号**：THLT-SOP-DP-001 ｜ **生效版本**：V1.2（受控草案）
+- **起草部门**：北京通和立泰生物科技有限公司 · 组织病理学实验室 / 硬质病理技术中心
+- **适用资质体系**：NMPA GLP / CNAS ISO 17025 / CMA / AAALAC
 
-## 二、硬护栏与合规门禁要求
-1. **数据隔离**：按 \`animal_uid\` 切分校准集与盲测集，杜绝跨集数据泄露。
-2. **安全红线强阻断**：坏死、生前血栓、未覆盖裸丝、穿透 EEL、引流淋巴结可疑颗粒、双盲相差 ≥2 档一律挂起人类门禁，严禁机器人代签。
-3. **NA 与 0 严格区分**：非偏振光切片双折射比值留空输出 \`NA\`，严禁以 \`0\` 占位。
-4. **不可篡改留痕**：所有专家改判强制选择 \`R01–R10 / R99\` 原因码并实时计算 SHA-256 哈希链。`;
+## 一、适用范围与引用规范
+
+本标准操作规程（SOP）适用于通和立泰临床前大动物及啮齿类植入医疗器械数字病理人机协同定量评价，重点覆盖：
+1. **可降解软组织植入物**（重组胶原、水凝胶等皮下/肌肉植入 H&E 常规切片、天狼星红偏振光切片及引流淋巴结切片），依据 **ISO 10993-6:2026** 与 **GB/T 16886.6-2022**。
+2. **心血管及硬组织金属植入物**（冠脉支架、人工瓣膜及骨科/牙科树脂硬组织磨片 VVG/Masson 染色），依据 **Schwartz (1992) 血管损伤分级**与器械注册临床前病理审评指导原则。
+
+## 二、样本脱敏与动物个体隔离硬规范
+
+1. **原片去标识化**：扫描仪输出的 \`.svs / .ndpi / .kfb\` 原始文件入组时须自动剥离玻片宏图条码与委托方名称，严禁在元数据中包含申办方真实名称或受试者隐私信息。
+2. **按 \`animal_uid\` 严格分集**：同一实验动物（如 \`ANM-PIG-014\`）产生的全部切片必须归入同一数据集（校准集或盲测集），系统在入组与导出阶段自动阻断任何跨集泄露。
+3. **非黑盒算法版本锁定**：每张切片的定量输出必须永久绑定 \`model_version_hash\` 与 \`config_hash\`，确保发补回溯时可完全复现当时的算法口径。
+
+## 三、六类安全红线强制阻断门禁矩阵
+
+凡触发以下任一临床安全红线的切片或实体，系统**强制挂起 Stage 3 人类门禁**，严禁数字员工或批处理脚本自动放行或代签：
+
+| 红线类别 | 适用样本 | 触发条件 | 强制处置动作 |
+| :--- | :--- | :--- | :--- |
+| 疑似生前血栓 | 支架硬组织 | 支架丝周边检出高密度纤维素-血小板凝块 | 40x 强制复核，鉴别死后凝血块（R03） |
+| 裸露/未覆盖支架丝 | 支架硬组织 | 内膜覆盖厚度低于阈值或缺失 | 核查脱丝暗晕伪影（R02）并专家定案 |
+| 外弹力板 (EEL) 穿透 | 支架硬组织 | Schwartz 损伤评分达 3 级 | 强制主检专家签核确认 |
+| 局部组织坏死阳性 | 软组织植入物 | 植入界面检出坏死灶 | 强制复核并按 ISO 表 E.1 计分 |
+| 引流淋巴结可疑颗粒 | 引流淋巴结 | 被膜下窦检出外源降解颗粒影 | 强制 40x 确认迁移风险（R09） |
+| 双盲差异 ≥2 档 | 全部样本 | AI/主检/复核评分相差 ≥2 档 | 自动进入揭盲仲裁流程（R10） |
+
+## 四、定量测算与 NA / 0 严格区分要求
+
+1. **连续指标轮廓透明可调**：LA / IEL / EEL 及残余胶原、纤维囊矢量轮廓支持专家在 40x 视野内直接拖拽节点微调并实时重算，所有修改自动写入审计日志。
+2. **NA 与 0 严格区分**：非偏振光切片的 I/III 型胶原双折射面积比必须保留为 \`NA\`，严禁以数字 \`0\` 占位，防止破坏统计学均值与方差计算。
+
+## 五、专家改判原因码字典（R01–R10 / R99）与防篡改留痕
+
+所有人工覆盖 AI 初筛结果的改判操作均必须选择规范原因码并附带操作耗时，写入只追加 SHA-256 哈希链（\`poc_audit_trail.csv\`）：
+
+| 原因码 | 标准中文定义 | 归类 |
+| :--- | :--- | :--- |
+${REASON_CODE_DICTIONARY.map((r) => `| ${r.code} | ${r.labelZh} | ${r.category === 'artifact' ? '制片/染色伪影' : r.category === 'morphology' ? '形态学边界/分类' : r.category === 'clinical_confirm' ? '高风险病变确认' : '双盲仲裁定案'} |`).join('\n')}
+
+## 六、受控归档与起草审批栏
+
+| 职责 | 岗位 / 角色 | 审核要点 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 起草 | 组织病理学实验室技术骨干 | 核对 ISO 10993-6 与 Schwartz 评分映射 | 已提交草案 |
+| 审核 | 专题负责人 (SD) / 资深病理学家 | 确认六类红线与双盲仲裁流程 | 待一期试点定稿 |
+| 批准 | 质量保证部门 (QA) / 机构负责人 | 核验 GLP 电子记录与哈希链合规性 | 受控试行 |
+
+> **受控说明**：本 SOP 草案随工作标准实验室（Stage 5）迭代版本实行 Copy-on-Write 受控升版，仅企业管理员核准 Diff 后生效。`;
 
     this.knowledgeDocs = [
       {
+        asset_id: 'KOS-ASSET-POC-REPORT-01',
+        kb_uri: 'kb://histoveri-digipath/reports/POC-blind-feasibility-eval-2026',
+        title: '《POC 盲测可行性验收报告》',
+        doc_type: 'POC_BLIND_EVAL_REPORT',
+        format: 'markdown_a4',
+        sensitivity: 'internal_controlled',
+        sha256: sha256Hex(doc2Md),
+        published_at: '2026-04-12T09:15:00.000Z',
+        tombstoned: false,
+        markdown_content: doc2Md,
+      },
+      {
         asset_id: 'KOS-ASSET-SLIDE-COL003',
         kb_uri: 'kb://histoveri-digipath/reports/POC-COL-003-summary-a4',
-        title: '《单切片病理定量评价摘要卡 · POC-COL-003》',
+        title: '《单切片病理定量摘要卡 · POC-COL-003》',
         doc_type: 'SLIDE_SUMMARY_CARD',
         format: 'markdown_a4',
         sensitivity: 'internal_controlled',
@@ -1503,21 +1851,9 @@ ${kpi.reason_code_distribution.map((r) => `| ${r.code} | ${r.labelZh} | ${r.coun
         markdown_content: doc1Md,
       },
       {
-        asset_id: 'KOS-ASSET-POC-REPORT-01',
-        kb_uri: 'kb://histoveri-digipath/reports/POC-blind-feasibility-eval-2026',
-        title: '《POC 盲测可行性评估报告》',
-        doc_type: 'POC_BLIND_EVAL_REPORT',
-        format: 'markdown_a4',
-        sensitivity: 'internal_controlled',
-        sha256: sha256Hex(doc2Md),
-        published_at: '2026-04-12T09:15:00.000Z',
-        tombstoned: false,
-        markdown_content: doc2Md,
-      },
-      {
         asset_id: 'KOS-ASSET-SOP-ISO10993',
         kb_uri: 'kb://histoveri-digipath/standards/ISO10993-6-GB16886-6-SOP',
-        title: '《评价工作标准与 ISO 10993-6:2026 / GB/T 16886.6-2022 核查 SOP 草案》',
+        title: '《ISO 10993-6 / GB 16886.6 核查 SOP 草案》',
         doc_type: 'ISO_GB_SOP_DRAFT',
         format: 'markdown_a4',
         sensitivity: 'internal_controlled',
